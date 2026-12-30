@@ -263,6 +263,38 @@ test("构建博客首页、文章、分类、标签、RSS 与 sitemap", async ()
   }
 });
 
+// 只有显式选择分章排版的正文使用导读样式，标题、目录和摘要仍来自同一份文章数据。
+test("导读按大章生成快捷链接，保留完整目录并转义摘要", async () => {
+  const { dir, file } = fixture();
+  const out = path.join(dir, "out");
+  try {
+    // 先检查旧文章不会加载导读样式，也不会因新增快捷导航改变已有目录。
+    await buildBlog(dir, out);
+    const page = path.join(out, "blog/post-a.html");
+    assert.doesNotMatch(fs.readFileSync(page, "utf8"), /guide\.css|guide-nav|guide-summary/);
+    // 复用显式锚点和自动去重的同名标题，章内小节只能进入完整目录。
+    const body = '<div class="guide"><section><h2 id="start">起点：阅读准备</h2><h3>细节</h3></section><section><h2>Start</h2></section></div>';
+    fs.writeFileSync(file, "<!--\ntitle: 指南\ndate: 2026-10-24\nsummary: A & B < C\n-->\n" + body);
+    await buildBlog(dir, out);
+    const html = fs.readFileSync(page, "utf8");
+    assert.ok(html.includes('href="../assets/guide.css"'));
+    assert.ok(html.includes('class="guide-summary"><strong>要点</strong>A &amp; B &lt; C</p>'));
+    const nav = html.match(/<nav class="guide-nav"[^>]*>([\s\S]*?)<\/nav>/)[1];
+    assert.deepEqual(nav.match(/href="#[^"]+"/g), ['href="#start"', 'href="#start-2"']);
+    // 快捷导航只显示主题，完整目录保留说明，二者都可访问同一章节。
+    assert.ok(nav.includes('href="#start">起点</a>'));
+    assert.ok(html.includes('class="toc-2" href="#start">起点：阅读准备</a>'));
+    assert.ok(html.includes('class="toc-3" href="#细节"'));
+    // 空摘要、无章节时不留下空色块或无法使用的导航。
+    fs.writeFileSync(file, '<!--\ntitle: 短文\ndate: 2026-10-24\n-->\n<div class="guide"><p>简短的记录</p></div>');
+    await buildBlog(dir, out);
+    assert.doesNotMatch(fs.readFileSync(page, "utf8"), /guide-nav|guide-summary/);
+  } finally {
+    // 只回收本用例创建的源文件与临时构建目录。
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // 让正文标题与模板控件重名，同时检查空摘要、特殊字符和全草稿时的静态导航。
 test("封面和菜单不占用正文目录锚点，摘要列表兼容空数据", async () => {
   const { dir, file } = fixture();

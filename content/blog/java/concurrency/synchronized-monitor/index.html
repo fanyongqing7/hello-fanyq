@@ -1,0 +1,232 @@
+<!--
+title: 一文搞懂synchronized实现原理
+date: 2026-03-05
+summary: 对象监视器用持有线程和重入计数管理同步访问。对照 synchronized 与 ReentrantLock 的代码，理解自动释放、中断等待和公平性对选型的影响。
+tags: [synchronized, Monitor, ReentrantLock, 技术导读]
+-->
+
+<div class="guide">
+<section>
+<h2 id="一synchronized-内部实现原理深度结合-monitor">synchronized 内部实现原理（深度结合 Monitor）</h2>
+<h3 id="1-核心前提锁的载体是对象">1. 核心前提：锁的载体是“对象”</h3>
+<p><code>synchronized</code> 无论修饰方法还是代码块，最终都要绑定到一个<strong>对象</strong>上（实例方法绑定 <code>this</code>，静态方法绑定 <code>Class</code> 对象，代码块绑定自定义对象），而对象的 <strong>Monitor（监视器/管程）</strong> 是实现锁的核心。</p>
+<h3 id="2-monitor-是什么">2. Monitor 是什么？</h3>
+<p>Monitor 是 JVM 层面的一种<strong>同步工具</strong>，本质是一个对象（C++ 实现），包含以下核心结构：</p>
+<table>
+<thead>
+<tr>
+<th>结构</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>所有者（Owner）</td>
+<td>指向当前持有锁的线程，初始为 null</td>
+</tr>
+<tr>
+<td>等待队列（WaitSet）</td>
+<td>存放调用 <code>wait()</code> 后进入 WAITING 状态的线程</td>
+</tr>
+<tr>
+<td>入口队列（EntryList）</td>
+<td>存放竞争锁失败、进入 BLOCKED 状态的线程</td>
+</tr>
+<tr>
+<td>重入计数器</td>
+<td>记录锁的重入次数（支持可重入），初始为 0，获取锁+1，释放锁-1</td>
+</tr>
+</tbody>
+</table>
+<h3 id="3-synchronized-结合-monitor-的执行流程">3. synchronized 结合 Monitor 的执行流程</h3>
+<a href="./images/01.png"><img alt="Monitor 的获取、可重入计数及释放流程" height="2214" loading="lazy" src="./images/01.png" width="1790"/></a>
+<p><strong>关键细节</strong>：</p>
+<ul>
+<li><strong>可重入性</strong>：同一线程多次获取同一把锁，仅增加重入计数器，不会死锁（如同步方法调用另一个同步方法）；</li>
+<li><strong>释放时机</strong>：正常执行完临界区代码/抛出异常时，都会释放锁（JVM 保证 <code>monitorexit</code> 一定会执行）；</li>
+<li><strong>锁升级与 Monitor</strong>：
+<ul>
+<li>偏向锁/轻量级锁阶段：不依赖完整的 Monitor，仅通过对象头的 Mark Word + CAS 实现，减少开销；</li>
+<li>升级为重量级锁后：才会关联到完整的 Monitor，此时竞争失败的线程会进入 EntryList 阻塞。</li>
+</ul>
+</li>
+</ul>
+<h3 id="4-synchronized-的底层指令代码块-vs-方法">4. synchronized 的底层指令（代码块 vs 方法）</h3>
+<table>
+<thead>
+<tr>
+<th>使用形式</th>
+<th>底层实现</th>
+<th>Monitor 交互方式</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>同步代码块</td>
+<td><code>monitorenter</code> / <code>monitorexit</code> 指令</td>
+<td>执行 <code>monitorenter</code> 获取 Monitor，<code>monitorexit</code> 释放</td>
+</tr>
+<tr>
+<td>同步实例方法</td>
+<td><code>ACC_SYNCHRONIZED</code> 标志位</td>
+<td>JVM 自动为 <code>this</code> 对象获取/释放 Monitor</td>
+</tr>
+<tr>
+<td>同步静态方法</td>
+<td><code>ACC_SYNCHRONIZED</code> 标志位</td>
+<td>JVM 自动为 <code>Class</code> 对象获取/释放 Monitor</td>
+</tr>
+</tbody>
+</table>
+</section>
+<section>
+<h2 id="二synchronized-vs-reentrantlock-核心区别">synchronized vs ReentrantLock 核心区别</h2>
+<p><code>ReentrantLock</code> 是 <code>java.util.concurrent.locks</code> 包下的<strong>显式锁</strong>，与 <code>synchronized</code>（隐式锁）的核心区别如下，用表格对比更清晰：</p>
+<table>
+<thead>
+<tr>
+<th>对比维度</th>
+<th>synchronized</th>
+<th>ReentrantLock</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>锁的性质</strong></td>
+<td>隐式锁（JVM 层面），自动获取/释放</td>
+<td>显式锁（API 层面），需手动 <code>lock()</code>/<code>unlock()</code>（建议放 finally）</td>
+</tr>
+<tr>
+<td><strong>可重入性</strong></td>
+<td>支持（JVM 自动维护重入计数器）</td>
+<td>支持（手动维护，默认非公平锁，可指定公平锁）</td>
+</tr>
+<tr>
+<td><strong>公平性</strong></td>
+<td>非公平锁（无法修改）</td>
+<td>支持公平锁/非公平锁（构造方法指定 <code>new ReentrantLock(true)</code>）</td>
+</tr>
+<tr>
+<td><strong>锁等待中断</strong></td>
+<td>不支持（等待的线程无法被中断）</td>
+<td>支持（<code>lockInterruptibly()</code> 可中断等待的线程）</td>
+</tr>
+<tr>
+<td><strong>超时获取锁</strong></td>
+<td>不支持（线程会一直阻塞）</td>
+<td>支持（<code>tryLock(long timeout, TimeUnit)</code> 超时放弃）</td>
+</tr>
+<tr>
+<td><strong>条件变量（Condition）</strong></td>
+<td>仅支持一个（Object 的 wait/notify）</td>
+<td>支持多个（<code>newCondition()</code> 创建多个 Condition，精准唤醒线程）</td>
+</tr>
+<tr>
+<td><strong>性能</strong></td>
+<td>JDK 1.6 后优化（锁升级），与 ReentrantLock 接近</td>
+<td>高并发下略优（灵活控制），但需手动释放</td>
+</tr>
+<tr>
+<td><strong>异常处理</strong></td>
+<td>自动释放锁（即使抛异常）</td>
+<td>需在 finally 中释放，否则会死锁</td>
+</tr>
+<tr>
+<td><strong>使用复杂度</strong></td>
+<td>简单（无需手动管理）</td>
+<td>复杂（需手动控制，易出错）</td>
+</tr>
+</tbody>
+</table>
+<h3 id="关键区别的代码示例">关键区别的代码示例</h3>
+<h4 id="1-reentrantlock-基本使用显式锁">1. ReentrantLock 基本使用（显式锁）</h4>
+<pre><code>import java.util.concurrent.locks.ReentrantLock;
+
+public class ReentrantLockDemo {
+    private static final ReentrantLock lock = new ReentrantLock(true); // 公平锁
+
+    public static void doTask() {
+        lock.lock(); // 手动获取锁
+        try {
+            System.out.println("线程 " + Thread.currentThread().getName() + " 执行任务");
+            Thread.sleep(1000);
+        } catch (InterruptedException e) {
+            e.printStackTrace();
+        } finally {
+            lock.unlock(); // 必须在finally中释放，避免死锁
+        }
+    }
+
+    public static void main(String[] args) {
+        new Thread(ReentrantLockDemo::doTask, "线程1").start();
+        new Thread(ReentrantLockDemo::doTask, "线程2").start();
+    }
+}
+</code></pre>
+<h4 id="2-reentrantlock-中断等待--超时获取">2. ReentrantLock 中断等待 + 超时获取</h4>
+<pre><code>import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
+
+public class ReentrantLockAdvance {
+    private static final ReentrantLock lock = new ReentrantLock();
+
+    public static void tryLockWithTimeout() {
+        try {
+            // 超时获取锁：3秒内获取不到则放弃
+            if (lock.tryLock(3, TimeUnit.SECONDS)) {
+                try {
+                    System.out.println(Thread.currentThread().getName() + " 获取锁成功");
+                    Thread.sleep(5000); // 模拟长时间执行业务
+                } finally {
+                    lock.unlock();
+                }
+            } else {
+                System.out.println(Thread.currentThread().getName() + " 超时未获取锁");
+            }
+        } catch (InterruptedException e) {
+            System.out.println(Thread.currentThread().getName() + " 等待锁时被中断");
+            Thread.currentThread().interrupt(); // 恢复中断标记
+        }
+    }
+
+    public static void main(String[] args) throws InterruptedException {
+        Thread t1 = new Thread(ReentrantLockAdvance::tryLockWithTimeout, "线程A");
+        Thread t2 = new Thread(ReentrantLockAdvance::tryLockWithTimeout, "线程B");
+&#32;&#32;&#32;&#32;&#32;&#32;&#32;&#32;
+        t1.start();
+        Thread.sleep(1000);
+        t2.start();
+        t2.interrupt(); // 中断线程B的等待
+    }
+}
+</code></pre>
+<p><strong>输出结果</strong>：</p>
+<pre><code>线程A 获取锁成功
+线程B 等待锁时被中断
+线程A 释放锁
+</code></pre>
+</section>
+<section>
+<h2 id="三使用场景选择建议">使用场景选择建议</h2>
+<ol>
+<li><strong>优先用 synchronized</strong>：大部分场景下（简单同步、低并发），<code>synchronized</code> 足够用，且 JVM 自动优化，无需手动管理，出错概率低；</li>
+<li><strong>选 ReentrantLock 的场景</strong>：
+<ul>
+<li>需要公平锁；</li>
+<li>需要中断等待锁的线程、超时获取锁；</li>
+<li>需要多个条件变量（精准唤醒部分线程）；</li>
+<li>高并发场景下需要更灵活的锁控制。</li>
+</ul>
+</li>
+</ol>
+</section>
+<section>
+<h2 id="总结">总结</h2>
+<ol>
+<li><code>synchronized</code> 基于 JVM 层面的 Monitor 实现，通过对象头的锁状态+锁升级机制保证性能，是隐式锁，自动获取/释放；</li>
+<li><code>ReentrantLock</code> 是 API 层面的显式锁，需手动 <code>lock()</code>/<code>unlock()</code>，支持公平锁、中断等待、超时获取等高级特性；</li>
+<li>选型原则：简单场景用 <code>synchronized</code>，复杂并发场景（需高级特性）用 <code>ReentrantLock</code>，且使用 <code>ReentrantLock</code> 时必须在 <code>finally</code> 中释放锁。</li>
+</ol>
+</section>
+<p class="source">原文来自<a href="https://www.cnblogs.com/qixing/p/19674901">博客园 · 七星6609</a>。</p>
+</div>

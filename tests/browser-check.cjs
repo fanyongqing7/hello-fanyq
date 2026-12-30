@@ -226,8 +226,16 @@ assert.ok(expectedPosts >= 12 + 241);
         for (const selector of [".cover-post h1", ".post-body", ".post-pager", ".post-info"]) {
           assert.equal(await page.locator(selector).count(), 1, file + " " + selector);
         }
-        // 原文不应带入内嵌脚本或样式，页面加载后所有正文图片都应有可用的固有尺寸。
+        // 原文不应带入内嵌脚本或样式，正文图片也必须能够离线解码。
         assert.equal(await page.locator(".post-body script, .post-body style").count(), 0, file);
+        // 浏览器默认不会加载长文末尾的懒加载图片。仅在测试页逐张触发解码，损坏或缺图会直接报错。
+        await page.locator('.post-body img[loading="lazy"]').evaluateAll(async images => {
+          // 控制大图的并发解码量，避免多个图文教程连续加载时占用过多内存。
+          for (const image of images) {
+            image.loading = "eager";
+            await image.decode();
+          }
+        });
         assert(await page.locator(".post-body img").evaluateAll(images => images.every(img => img.complete && img.naturalWidth > 0)), file);
         // 没有小节的短文无需目录，有小节时逐项比对实际标题与目录的目标和顺序。
         assert(await page.evaluate(() => {

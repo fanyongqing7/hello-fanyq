@@ -1,0 +1,54 @@
+<!--
+title: Java对象的浅拷贝和深拷贝&&String类型的赋值
+date: 2018-12-04
+summary: 判断拷贝深度，可以沿着对象的引用逐层检查。浅拷贝让两个对象共享嵌套对象，深拷贝则为需要独立修改的成员创建副本。文末用 String 比较赋值与对象创建。
+tags: [Java, 浅拷贝, 深拷贝, String, 技术导读]
+-->
+
+<div class="guide">
+<p>Java中的数据类型分为基本数据类型和引用数据类型。对于这两种数据类型，在进行赋值操作、方法传参或返回值时，会有值传递和引用（地址）传递的差别。</p>
+<section>
+<h2>浅拷贝（Shallow Copy）：</h2>
+<p>①对于数据类型是基本数据类型的成员变量，浅拷贝会直接进行值传递，也就是将该属性值复制一份给新的对象。因为是两份不同的数据，所以对其中一个对象的该成员变量值进行修改，不会影响另一个对象拷贝得到的数据。</p>
+<p>②对于数据类型是引用数据类型的成员变量，比如说成员变量是某个数组、某个类的对象等，那么浅拷贝会进行引用传递，也就是只是将该成员变量的引用值（内存地址）复制一份给新的对象。因为实际上两个对象的该成员变量都指向同一个实例。在这种情况下，在一个对象中修改该成员变量会影响到另一个对象的该成员变量值。</p>
+<aside class="note">注：String类型通过常量赋值时相当于基本数据类型，通过new关键字创建对象时便是引用数据类型</aside>
+<p>以下情况下均是对象的浅拷贝：</p>
+<p>（1）拷贝构造函数</p>
+<p>（2）普通重写clone()方法（使用clone方法的类必须实现Cloneable接口，否则会抛出异常CloneNotSupportedException）</p>
+</section>
+<section>
+<h2>深拷贝：</h2>
+<p>首先介绍对象图的概念。设想一下，一个类有一个对象，其成员变量中又有一个对象，该对象指向另一个对象，另一个对象又指向另一个对象，直到一个确定的实例。这就形成了对象图。</p>
+<p>对于深拷贝，不仅要复制对象的所有基本数据类型的成员变量值，还要为所有引用数据类型的成员变量申请存储空间，并复制每个引用数据类型成员变量所引用的对象，直到该对象可达的所有对象。也就是说，要对整个对象图进行拷贝！</p>
+<p>简单地说，深拷贝对引用数据类型的成员变量的对象图中所有的对象都开辟了内存空间；而浅拷贝只是传递地址指向，新的对象并没有对引用数据类型创建内存空间。</p>
+<p>因为创建内存空间和拷贝整个对象图，所以深拷贝相比于浅拷贝速度较慢并且花销较大。</p>
+<p>以下情况下均是对象的深拷贝：</p>
+<p>（1）对象图中所有对象均重写clone()方法来实现深拷贝：对象图的每一层的每一个对象都实现Cloneable接口并重写clone方法，最后在最顶层的类的重写的clone方法中调用所有的clone方法即可实现深拷贝。简单的说就是：每一层的每个对象都进行浅拷贝=深拷贝。</p>
+<p>（2）通过对象序列化实现深拷贝</p>
+</section>
+<section>
+<h2>Java中用字符串常量赋值和使用new构造String对象的区别</h2>
+<pre><code>String str1 = "ABC";
+String str2 = new String("ABC");</code></pre>
+<p>String str1 = “ABC”;可能创建一个或者不创建对象，如果”ABC”这个字符串在java String池里不存在，会在java String池里创建一个创建一个String对象(“ABC”)，然后str1指向这个内存地址，无论以后用这种方式创建多少个值为”ABC”的字符串对象，始终只有一个内存地址被分配，之后的都是String的拷贝，Java中称为“字符串驻留”，所有的字符串常量都会在编译之后自动地驻留。</p>
+<p>String str2 = new String(“ABC”);至少创建一个对象，也可能两个。因为用到new关键字，肯定会在heap中创建一个str2的String对象，它的value是“ABC”。同时如果这个字符串再java String池里不存在，会在java池里创建这个String对象“ABC”</p>
+<pre><code>String str1 = new String("ABC");
+String str2 = new String("ABC");
+System.out.println(str1 == str2); //false
+
+String str3 = "ABC";
+String str4 = "ABC";
+String str5 =  "AB" + "C";
+System.out.println(str3 == str4);   //true
+System.out.println(str3 == str5);  // true
+
+
+String a  = "ABC";
+String b = "AB";
+String c = b + "C";
+System.out.println( a == c );//false</code></pre>
+<p>注意最后一个a与c相等的判断:a、b在编译时就已经被确定了，而c是引用变量，不会在编译时就被确定。运行时b与“C”的拼接是通过StringBuilder（JDK1.5之前是StringBuffer）实现的，最后调用的StringBuilder的toString函数返回一个新的String对象</p>
+<p>应用的情况：建议在平时的使用中，尽量使用String = “abcd”;这种方式来创建字符串，而不是String = new String(“abcd”);这种形式，因为使用new构造器创建字符串对象一定会开辟一个新的heap空间，而双引号则是采用了String intern(字符串驻留)进行了优化，效率比构造器高。</p>
+</section>
+<p class="source">原文来自<a href="https://www.cnblogs.com/genggeng/p/10065885.html">博客园 · 庚拓天下</a>。</p>
+</div>

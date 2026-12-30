@@ -1,0 +1,329 @@
+<!--
+title: 一文搞懂 AQS （AbstractQueuedSynchronizer 抽象队列同步器 ）的原理
+date: 2026-03-05
+summary: 同步器子类定义获取和释放资源的规则，AQS 管理状态、排队与唤醒。沿着独占锁的获取和释放流程，观察线程何时阻塞、何时重试。
+tags: [AQS, Java 并发, ReentrantLock, 技术导读]
+-->
+
+<div class="guide">
+<p>AQS（AbstractQueuedSynchronizer）的核心原理是理解 Java 并发包（JUC）的“底层骨架”——ReentrantLock、CountDownLatch、Semaphore 等核心组件均基于 AQS 实现，掌握它就能从根源理解 JUC 同步工具的设计逻辑。</p>
+<section>
+<h2 id="一aqs-核心定位与设计哲学">AQS 核心定位与设计哲学</h2>
+<h3 id="1-核心定位">1. 核心定位</h3>
+<p>AQS 是 <code>java.util.concurrent.locks</code> 下的抽象类，是<strong>JUC 同步组件的通用框架</strong>：它封装了“同步状态管理、线程排队、阻塞/唤醒”等底层逻辑，让开发者只需关注“如何获取/释放同步状态”，无需重复编写线程排队、阻塞等通用逻辑。</p>
+<h3 id="2-三大核心设计思想">2. 三大核心设计思想</h3>
+<table>
+<thead>
+<tr>
+<th>设计思想</th>
+<th>核心实现</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>状态中心化</td>
+<td>用 <code>volatile int state</code> 存储同步状态（如锁的重入次数、信号量许可数），CAS 保证状态修改原子性</td>
+</tr>
+<tr>
+<td>队列规范化</td>
+<td>基于<strong>CLH 双向链表</strong>实现等待队列，存放竞争失败的线程，保证线程排队的 FIFO 特性</td>
+</tr>
+<tr>
+<td>模板方法解耦</td>
+<td>定义通用模板方法（如 <code>acquire()</code>/<code>release()</code>），子类仅需重写 <code>tryAcquire()</code> 等方法定义“状态获取/释放规则”</td>
+</tr>
+</tbody>
+</table>
+</section>
+<section>
+<h2 id="二aqs-核心结构拆解">AQS 核心结构拆解</h2>
+<h3 id="1-同步状态state-变量核心数据">1. 同步状态：state 变量（核心数据）</h3>
+<pre><code>// AQS 核心状态变量，volatile 保证多线程可见性
+private volatile int state;
+
+// 获取状态（final 保证不被重写）
+protected final int getState() { return state; }
+
+// 设置状态（无原子性保证，仅赋值）
+protected final void setState(int newState) { state = newState; }
+
+// CAS 修改状态（核心！保证状态修改的原子性）
+protected final boolean compareAndSetState(int expect, int update) {
+    return UNSAFE.compareAndSwapInt(this, stateOffset, expect, update);
+}
+</code></pre>
+<p>不同同步组件对 <code>state</code> 的语义定义不同：</p>
+<ul>
+<li>ReentrantLock：<code>state=0</code> 无锁，<code>state&gt;0</code> 表示锁的重入次数；</li>
+<li>Semaphore：<code>state</code> 表示可用许可数；</li>
+<li>CountDownLatch：<code>state</code> 表示倒计时计数器值；</li>
+<li>ReentrantReadWriteLock：高 16 位=读锁计数，低 16 位=写锁计数。</li>
+</ul>
+<h3 id="2-等待队列clh-双向链表线程排队容器">2. 等待队列：CLH 双向链表（线程排队容器）</h3>
+<p>AQS 的等待队列是<strong>双向链表</strong>，每个节点是 <code>Node</code> 类（封装线程、等待状态、节点关系），核心结构如下：</p>
+<pre><code>static final class Node {
+    // 模式标记：独占模式（如 ReentrantLock）
+    static final Node EXCLUSIVE = null;
+    // 模式标记：共享模式（如 Semaphore）
+    static final Node SHARED = new Node();
+
+    // 节点状态（负值有效，正值取消）
+    static final int CANCELLED =  1;  // 线程取消竞争
+    static final int SIGNAL    = -1;  // 后继节点需被唤醒
+    static final int CONDITION = -2;  // 线程在 Condition 队列等待
+    static final int PROPAGATE = -3;  // 共享模式下传播唤醒
+
+    volatile int waitStatus;    // 节点等待状态
+    volatile Node prev;         // 前驱节点
+    volatile Node next;         // 后继节点
+    volatile Thread thread;     // 节点绑定的线程
+    Node nextWaiter;            // 模式标记/Condition 后继节点
+}
+</code></pre>
+<p>队列有两个核心指针：</p>
+<ul>
+<li><code>head</code>：头节点（已获取锁的线程节点，释放锁时唤醒后继）；</li>
+<li><code>tail</code>：尾节点（新竞争失败的线程节点被添加到尾部）。</li>
+</ul>
+<h3 id="3-核心方法体系模板方法--可重写方法">3. 核心方法体系（模板方法 + 可重写方法）</h3>
+<p>AQS 将逻辑分为“通用逻辑”（排队、阻塞、唤醒）和“自定义逻辑”（状态获取/释放），通过模板方法解耦：</p>
+<table>
+<thead>
+<tr>
+<th>方法类型</th>
+<th>方法名</th>
+<th>作用</th>
+<th>是否可重写</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>模板方法（通用）</td>
+<td>acquire(int arg)</td>
+<td>独占式获取状态（不响应中断）</td>
+<td>❌ 不可重写</td>
+</tr>
+<tr>
+<td>模板方法（通用）</td>
+<td>release(int arg)</td>
+<td>独占式释放状态</td>
+<td>❌ 不可重写</td>
+</tr>
+<tr>
+<td>模板方法（通用）</td>
+<td>acquireShared(int arg)</td>
+<td>共享式获取状态</td>
+<td>❌ 不可重写</td>
+</tr>
+<tr>
+<td>模板方法（通用）</td>
+<td>releaseShared(int arg)</td>
+<td>共享式释放状态</td>
+<td>❌ 不可重写</td>
+</tr>
+<tr>
+<td>可重写方法（自定义）</td>
+<td>tryAcquire(int arg)</td>
+<td>独占式尝试获取状态（子类定义规则）</td>
+<td>✅ 可重写</td>
+</tr>
+<tr>
+<td>可重写方法（自定义）</td>
+<td>tryRelease(int arg)</td>
+<td>独占式尝试释放状态（子类定义规则）</td>
+<td>✅ 可重写</td>
+</tr>
+<tr>
+<td>可重写方法（自定义）</td>
+<td>tryAcquireShared(int)</td>
+<td>共享式尝试获取状态（子类定义规则）</td>
+<td>✅ 可重写</td>
+</tr>
+<tr>
+<td>可重写方法（自定义）</td>
+<td>tryReleaseShared(int)</td>
+<td>共享式尝试释放状态（子类定义规则）</td>
+<td>✅ 可重写</td>
+</tr>
+</tbody>
+</table>
+</section>
+<section>
+<h2 id="三aqs-核心流程独占模式reentrantlock-为例">AQS 核心流程（独占模式，ReentrantLock 为例）</h2>
+<h3 id="1-独占式获取锁acquire完整流程">1. 独占式获取锁（acquire()）完整流程</h3>
+<a href="./images/01.png"><img alt="AQS 独占获取流程，从 tryAcquire 到入队、阻塞与重试" height="3692" loading="lazy" src="./images/01.png" width="1868"/></a>
+<p><strong>关键细节</strong>：</p>
+<ul>
+<li><code>tryAcquire(1)</code>：ReentrantLock 重写该方法，逻辑是“state=0 则 CAS 改为 1；state&gt;0 且是当前线程则 state+1（重入），否则失败”；</li>
+<li>CAS 加尾节点：避免多线程竞争导致队列错乱，是 AQS 线程安全的核心；</li>
+<li>SIGNAL 标记：前驱节点设为 <code>-1</code>，确保释放锁时能精准唤醒后继线程；</li>
+<li>自旋+阻塞：先自旋重试（减少上下文切换），失败才阻塞，是性能优化核心。</li>
+</ul>
+<h3 id="2-独占式释放锁release完整流程">2. 独占式释放锁（release()）完整流程</h3>
+<a href="./images/02.png"><img alt="AQS 释放锁流程，从 tryRelease 到唤醒后继线程" height="2490" loading="lazy" src="./images/02.png" width="1212"/></a>
+<p><strong>关键细节</strong>：</p>
+<ul>
+<li><code>tryRelease(1)</code>：ReentrantLock 重写该方法，逻辑是“state-1，若减至 0 则清空锁持有者，返回 true；否则返回 false”；</li>
+<li>仅唤醒 head 后继：保证队列 FIFO 特性，符合独占锁“同一时刻仅一个线程持有”的规则；</li>
+<li>唤醒后不直接获取锁：被唤醒线程回到 <code>acquire()</code> 的自旋逻辑，重新尝试 <code>tryAcquire()</code>。</li>
+</ul>
+</section>
+<section>
+<h2 id="四aqs-两种核心模式对比">AQS 两种核心模式对比</h2>
+<p>AQS 支持“独占模式”和“共享模式”，适配不同同步场景：</p>
+<table>
+<thead>
+<tr>
+<th>模式</th>
+<th>核心特点</th>
+<th>典型应用</th>
+<th>核心差异点</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>独占模式</td>
+<td>同一时刻仅一个线程获取状态</td>
+<td>ReentrantLock、写锁</td>
+<td>释放时仅唤醒一个后继线程</td>
+</tr>
+<tr>
+<td>共享模式</td>
+<td>同一时刻多个线程可获取状态</td>
+<td>Semaphore、CountDownLatch、读锁</td>
+<td>释放时“传播唤醒”多个后继线程</td>
+</tr>
+</tbody>
+</table>
+</section>
+<section>
+<h2 id="五实战基于-aqs-实现极简独占锁">实战：基于 AQS 实现极简独占锁</h2>
+<p>通过自定义 AQS 子类，直观理解 AQS 的使用方式（核心是重写 <code>tryAcquire()</code>/<code>tryRelease()</code>）：</p>
+<pre><code>import java.util.concurrent.locks.AbstractQueuedSynchronizer;
+import java.util.concurrent.locks.Lock;
+
+public class MyAqsLock implements Lock {
+    // 内部类继承 AQS，重写核心方法
+    private final Sync sync = new Sync();
+
+    // AQS 子类：实现独占锁逻辑
+    private static class Sync extends AbstractQueuedSynchronizer {
+        // 独占式尝试获取锁
+        @Override
+        protected boolean tryAcquire(int arg) {
+            // CAS 修改 state：0→1 表示获取锁
+            if (compareAndSetState(0, 1)) {
+                setExclusiveOwnerThread(Thread.currentThread());
+                return true;
+            }
+            // 重入逻辑：当前线程已持有锁，state+1
+            else if (getExclusiveOwnerThread() == Thread.currentThread()) {
+                setState(getState() + 1);
+                return true;
+            }
+            return false;
+        }
+
+        // 独占式尝试释放锁
+        @Override
+        protected boolean tryRelease(int arg) {
+            // 非锁持有者释放，抛异常
+            if (getExclusiveOwnerThread() != Thread.currentThread()) {
+                throw new IllegalMonitorStateException();
+            }
+            // 重入释放：state-1
+            int newState = getState() - 1;
+            boolean free = newState == 0;
+            if (free) {
+                setExclusiveOwnerThread(null); // 清空锁持有者
+            }
+            setState(newState);
+            return free;
+        }
+
+        // 判断是否持有锁
+        protected boolean isLocked() {
+            return getState() != 0;
+        }
+    }
+
+    // Lock 接口实现：调用 AQS 模板方法
+    @Override
+    public void lock() {
+        sync.acquire(1);
+    }
+
+    @Override
+    public void unlock() {
+        sync.release(1);
+    }
+
+    // 其他 Lock 方法简化实现（略）
+    @Override
+    public void lockInterruptibly() throws InterruptedException {
+        sync.acquireInterruptibly(1);
+    }
+
+    @Override
+    public boolean tryLock() {
+        return sync.tryAcquire(1);
+    }
+
+    @Override
+    public boolean tryLock(long time, java.util.concurrent.TimeUnit unit) throws InterruptedException {
+        return sync.tryAcquireNanos(1, unit.toNanos(time));
+    }
+
+    @Override
+    public java.util.concurrent.locks.Condition newCondition() {
+        return sync.new ConditionObject();
+    }
+
+    // 测试
+    public static void main(String[] args) {
+        MyAqsLock lock = new MyAqsLock();
+        // 线程1获取锁
+        new Thread(() -&gt; {
+            lock.lock();
+            try {
+                System.out.println("线程1持有锁，执行任务");
+                Thread.sleep(2000);
+            } catch (InterruptedException e) {
+                e.printStackTrace();
+            } finally {
+                lock.unlock();
+                System.out.println("线程1释放锁");
+            }
+        }, "线程1").start();
+
+        // 线程2竞争锁（阻塞）
+        new Thread(() -&gt; {
+            lock.lock();
+            try {
+                System.out.println("线程2持有锁，执行任务");
+            } finally {
+                lock.unlock();
+                System.out.println("线程2释放锁");
+            }
+        }, "线程2").start();
+    }
+}
+</code></pre>
+<p><strong>输出结果</strong>：</p>
+<pre><code>线程1持有锁，执行任务
+线程1释放锁
+线程2持有锁，执行任务
+线程2释放锁
+</code></pre>
+<p><strong>核心说明</strong>：自定义锁仅需重写 <code>tryAcquire()</code>/<code>tryRelease()</code> 定义“状态规则”，排队、阻塞、唤醒等逻辑均由 AQS 模板方法自动完成。</p>
+</section>
+<section>
+<h2 id="总结">总结</h2>
+<ol>
+<li>AQS 核心是 <code>volatile int state</code>（同步状态）+ CLH 双向队列（线程排队）+ 模板方法（解耦通用/自定义逻辑）；</li>
+<li>独占模式核心流程：尝试获取→失败入队→自旋重试→阻塞→唤醒后重试；释放时仅唤醒一个后继线程；</li>
+<li>子类只需重写 <code>tryAcquire()</code>/<code>tryRelease()</code> 等方法定义“状态获取/释放规则”，无需关注底层排队、阻塞逻辑，大幅降低同步组件开发成本。</li>
+</ol>
+</section>
+<p class="source">原文来自<a href="https://www.cnblogs.com/qixing/p/19675014">博客园 · 七星6609</a>。</p>
+</div>

@@ -1,0 +1,35 @@
+<!--
+title: 方法区、永久代、元空间之间有什么关系
+date: 2024-01-05
+summary: 方法区是 JVM 规范中的逻辑区域。HotSpot 在 JDK 8 中用元空间取代永久代，把类元数据移到本地内存，也改变了容量限制与溢出诊断方式。
+tags: [JVM, 方法区, 永久代, 元空间, 技术导读]
+-->
+
+<div class="guide">
+<p>在Java虚拟机（JVM）中，方法区、永久代和元空间都是与存储类的元数据、常量、静态变量等相关的内存区域。下面我将详细解释它们之间的关系和区别。</p>
+<section>
+<h2 id="8k56q">方法区（Method Area）</h2>
+<p>方法区是JVM规范中定义的一个逻辑区域，它用于存储已被虚拟机加载的类信息、常量、静态变量、即时编译器编译后的代码等数据。方法区是线程共享的内存区域。</p>
+</section>
+
+<section>
+<h2 id="68k3e">永久代（PermGen）</h2>
+<p>永久代是方法区的一种实现，它是在JVM中使用的一个术语，特别是在HotSpot虚拟机中。在Java 8之前的版本中，HotSpot虚拟机使用永久代来存储类的元数据和其他与类相关的结构。永久代有一个固定的大小上限，可以通过JVM启动参数<code>-XX:MaxPermSize</code>进行设置。一旦永久代的空间不足，就会抛出<code>OutOfMemoryError: PermGen space</code>错误。</p>
+</section>
+
+<section>
+<h2 id="1dplk">元空间（Metaspace）</h2>
+<p>从Java 8开始，HotSpot虚拟机移除了永久代的概念，取而代之的是元空间。元空间同样用于存储类的元数据，但它并不在虚拟机内存中，而是使用本地内存（即操作系统的内存）。这意味着元空间的大小受到系统可用内存的限制，而不是由JVM的参数直接限制。元空间的大小可以通过参数<code>-XX:MetaspaceSize</code>和<code>-XX:MaxMetaspaceSize</code>进行调整。</p>
+</section>
+
+<section>
+<h2 id="f5vbh">关系和区别</h2>
+<aside class="ok"><p>总结一下，方法区是JVM规范中定义的一个内存区域，用于存储类的元数据等信息。永久代和元空间都是方法区的具体实现，但它们存在于不同的Java版本中：</p></aside>
+<ul><li><strong>「永久代」</strong>：Java 8之前的HotSpot虚拟机实现。</li><li><strong>「元空间」</strong>：Java 8及以后版本的HotSpot虚拟机实现。</li></ul>
+<p>主要区别在于：</p>
+<ul><li><strong>「位置」</strong>：永久代在JVM堆内存中，而元空间在本地内存中。</li><li><strong>「大小限制」</strong>：永久代有固定的大小限制，元空间的大小受本地内存限制。</li><li><strong>「内存溢出」</strong>：永久代满了会抛出      <code>OutOfMemoryError: PermGen space</code>，而元空间满了会抛出      <code>OutOfMemoryError: Metaspace</code>。</li></ul>
+<p>这些变化的目的是为了提高性能，减少内存溢出的可能性，并使类元数据的管理更加灵活。</p>
+</section>
+
+<p class="source">原文来自<a href="https://cloud.tencent.com/developer/article/2377308" rel="noopener noreferrer" target="_blank">腾讯云开发者社区 · 程序员朱永胜</a>。</p>
+</div>

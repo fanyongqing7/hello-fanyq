@@ -1,0 +1,92 @@
+/* 仅分章导读加载本文件。屏幕上放宽参考稿的纸面，打印时再按 A4 留白。 */
+:root{background:#e5e7eb;--ink:#1f2937;--muted:#586477;--line:#d1d5db;--accent:#1d4ed8;--tint:#eff6ff;--soft:#f3f4f6;--gutter:clamp(16px,4vw,42px)}
+html[data-theme=dark]{background:#101620;--tint:#1d3355}
+body{max-width:900px;margin:20px auto;background:var(--bg);box-shadow:0 2px 14px #17203220}
+.page-ribbons,.cover-particles,.cover-post::before{display:none}
+.cover-post,.cover-post + #main,.cover-post ~ .site-footer{width:100%;padding-inline:var(--gutter);box-shadow:none}
+/* 标题、日期与分类在同一张纸面左对齐，沿用博客的菜单、夜间开关和分类链接。 */
+.cover-post{display:block;min-height:0;padding-block:36px 0;text-align:left;background:none;color:var(--ink)}
+.cover-post .cover-text{width:100%;text-shadow:none}
+.cover-post h1{font-size:clamp(21px,2vw,25px);line-height:1.4;text-wrap:balance}
+.cover-post .post-info,.post-tags{display:inline-flex;justify-content:flex-start;color:var(--muted);font-size:13px;gap:4px 13px;margin:8px 12px 0 0}
+.post-tags .tag{padding:0;font:inherit;background:none}
+.post-tags .tag-category{color:var(--accent)}
+.cover-post :focus-visible{outline-color:var(--accent)}
+.menu-button,.past-cover .menu-button{background:var(--bg);border-color:var(--line);color:var(--ink)}
+.menu-button:hover{background:var(--soft)}
+.post-layout{padding:15px 0 32px}
+/* 章名较长时折到下一行。序号与下方章标题按相同顺序排列，无脚本也能跳转。 */
+.guide-nav{display:flex;flex-wrap:wrap;gap:7px;counter-reset:chapter}
+.guide-nav a{display:flex;align-items:center;gap:5px;padding:4px 9px;line-height:1.5;color:var(--accent);background:var(--tint);border:1px solid color-mix(in srgb,var(--accent) 16%,transparent);border-radius:4px;font-size:13px}
+.guide-nav a::before{counter-increment:chapter;content:counter(chapter);flex:none;text-align:center;border:1px solid;border-radius:50%;width:1.25em;line-height:1.25em;font-size:11px}
+.guide-nav a:is(:hover,:focus-visible){border-color:currentColor}
+.guide-summary{margin:12px 0 16px;padding:10px 14px;background:var(--tint);border-left:4px solid var(--accent);font-size:14px;line-height:1.75}
+.guide-summary strong{color:var(--accent);margin-right:.65em}
+/* 每章用一条有序号的色带分隔，章内标题用蓝色竖线区分，不依赖颜色判断层次。 */
+.guide{font-size:15.5px;line-height:1.78;counter-reset:part}
+.guide>section{--panel-pad:clamp(12px,2vw,18px);border:1px solid var(--line);border-radius:7px;margin:16px 0;padding:0 var(--panel-pad) 6px;counter-increment:part}
+.guide>section>h2{margin:-1px calc(-1 * var(--panel-pad) - 1px) 14px;padding:9px var(--panel-pad);background:#047857;border-radius:7px 7px 0 0;font-size:17px;color:#fff}
+.guide>section:nth-of-type(5n+2)>h2{background:#b45309}
+.guide>section:nth-of-type(5n+3)>h2{background:#1d4ed8}
+.guide>section:nth-of-type(5n+4)>h2{background:#b91c1c}
+.guide>section:nth-of-type(5n+5)>h2{background:#334155}
+.guide>section>h2::before{content:counter(part,decimal-leading-zero);display:inline-block;vertical-align:2px;background:#ffffff30;border-radius:4px;padding:2px 8px;margin-right:10px;font:600 12px/1.45 var(--mono)}
+.guide h3{margin:18px 0 7px;padding-left:10px;border-left:3px solid var(--accent);font-size:17px}
+.guide :is(h4,h5){color:var(--accent);margin:14px 0 6px;font-size:15.5px}
+.guide :is(p,ul,ol){margin:9px 0}
+.guide li{margin-block:3px}
+.guide img{margin:14px auto}
+.guide figure{margin:14px 0}
+.guide figcaption,.guide .source{color:var(--muted);font-size:13px}
+.guide .source{margin-top:22px;border-top:2px solid var(--ink);padding-top:10px}
+/* 引用与边界说明用浅色底，暗色模式下复用阅读栏的底色混合出低亮度提示。 */
+.guide :is(blockquote,aside){--mark:#f59e0b;margin:12px 0;border-left:3px solid var(--mark);padding:9px 13px;font-size:14px;background:color-mix(in srgb,var(--mark) 9%,var(--bg));border-radius:4px}
+.guide .warn{--mark:#dc2626}
+.guide .ok{--mark:#059669}
+.guide :is(blockquote,aside)>:first-child{margin-top:0}
+.guide :is(blockquote,aside)>:last-child{margin-bottom:0}
+/* 保留代码缩进和 ASCII 示意图的对齐。超宽代码与表格在自身区域滚动。 */
+.post-body .guide code{color:inherit;background:var(--soft);padding:1px 4px}
+.guide pre{margin:12px 0;padding:12px 14px;border:1px solid var(--line);background:var(--soft);color:var(--ink);font:13px/1.62 var(--mono);tab-size:4}
+.post-body .guide pre code,.post-body .guide h2 code{background:none;padding:0}
+.guide table{margin:12px 0;font-size:14px;line-height:1.6}
+.guide :is(td,th){padding:7px 10px}
+.guide td{min-width:6em}
+.guide hr{margin:18px 0}
+.post-pager{margin-top:28px}
+/* 宽屏把完整目录放在右侧留白里。窄屏将菜单移至标题上方，避免遮住长标题。 */
+@media(min-width:1210px){
+  body{width:calc(100% - 432px)}
+  /* 正文宽度不含内边距，目录需额外跨过纸面留白，右侧再给视口边缘留出 16px。 */
+  .post-layout{gap:calc(var(--gutter) + 18px);grid-template-columns:100% min(244px,calc(50vw - 50% - var(--gutter) - 34px))}
+  .toc{margin-top:0;border-radius:6px}
+}
+@media(max-width:1209px){
+  .cover-post{padding-top:74px}
+  .menu-button{left:var(--gutter)}
+  .theme-switch{right:var(--gutter)}
+  .toc{margin-bottom:12px;border-radius:4px;font-size:13px}
+  .toc summary{padding:7px 11px}
+}
+@media(max-width:640px){
+  body{margin:0}
+  .cover-post{padding-top:64px}
+  .cover-post .post-info,.post-tags{gap:3px 9px;margin-right:0}
+  .guide-nav a{padding:6px 8px}
+  .guide>section>h2,.guide h3{font-size:16px}
+  .guide pre{padding:10px}
+}
+/* 打印隐藏交互区，长章允许跨页；标题尽量留在后续内容所在页。 */
+@media print{
+  @page{size:A4 portrait;margin:10mm 11mm}
+  :root,:root[data-theme=dark]{background:white;--ink:#1f2937;--bg:white;--line:#d1d5db;--accent:#1d4ed8;--tint:#eff6ff;--soft:#f3f4f6;--muted:#586477;--gutter:0}
+  body{width:auto;max-width:none;margin:0;box-shadow:none;print-color-adjust:exact}
+  .menu-button,.theme-switch,.toc,.guide-nav,.post-pager,.site-footer{display:none}
+  .cover-post,.post-layout{display:block;padding:0}
+  .guide,.guide-summary,.guide table{font-size:10pt}
+  .guide :is(h2,h3,h4,h5){break-after:avoid}
+  .guide :is(tr,img,blockquote,aside){break-inside:avoid}
+  .guide pre,.post-body .guide pre code{white-space:pre-wrap;overflow-wrap:anywhere;font-size:8pt}
+  .guide table{display:table;table-layout:fixed}
+  .guide :is(td,th){min-width:0;white-space:normal}
+}

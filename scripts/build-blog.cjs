@@ -489,7 +489,7 @@ ${directory}${directory || posts.length ? sections.join("\n") : '<p class="empty
     }));
   };
 
-  // 全站文章使用相同的插画横幅、阅读栏、目录与相邻文章导航。
+  // 所有文章共用阅读栏、目录与相邻文章导航，分章导读另用紧凑的纸面标题。
   const renderPost = post => {
     // 前后文章以全部已发布文章的时间顺序为准，边界处返回归档。
     const index = published.indexOf(post);
@@ -516,12 +516,29 @@ ${directory}${directory || posts.length ? sections.join("\n") : '<p class="empty
       </div>`;
     // 阻止文章标题或摘要中的尖括号提前闭合结构化数据脚本。
     const extraHead = '<meta property="article:published_time" content="' + post.date + '">\n<script type="application/ld+json">' + JSON.stringify({ "@context": "https://schema.org", "@type": "BlogPosting", headline: post.title, datePublished: post.date, url: SITE + "blog/" + post.slug + ".html", description: post.summary }).replace(/</g, "\\u003c") + "</script>";
-    // 阅读栏只承载正文和前后翻页，标题较长时让封面自行增高。
+    // 仅正文以导读容器开头时加载专用样式，普通文章和代码中展示的示例不受影响。
+    const guide = post.html.startsWith('<div class="guide">');
+    let intro = "";
+    if (guide) {
+      // 快捷导航沿用完整目录已去重的锚点和标题文本，只列出大章，避免长文的小节挤占首屏。
+      const chapters = [];
+      for (const item of post.toc) {
+        // 小节留给完整目录。快捷链接取冒号前的主题，避免副标题过长；完整标题仍在目录和正文中。
+        if (item.level === 2) {
+          const label = item.text.split("：", 1)[0] || item.text;
+          chapters.push('<a href="#' + escape(item.id) + '">' + label + '</a>');
+        }
+      }
+      // 导读允许没有标题或摘要，两项分别按需显示，摘要与归档共用文章头的纯文本。
+      if (chapters.length) intro = '<nav class="guide-nav" aria-label="章节速览">' + chapters.join("") + '</nav>';
+      if (post.summary) intro += '<p class="guide-summary"><strong>要点</strong>' + escape(post.summary) + '</p>';
+    }
+    // 速览紧邻正文，跳过标题时依然可以通过完整目录定位到任意小节。
     const body = `
 <div class="post-layout">
   ${toc}
   <article class="post">
-    <div class="post-body">${post.html}</div>
+    ${intro}<div class="post-body">${post.html}</div>
     <nav class="post-pager" aria-label="前后文章">
       <a class="pager-newer" href="${newer ? "./" + newer.slug + ".html" : "./index.html"}"><span>更新</span>${newer ? escape(newer.title) : "回到文章列表"}</a>
       <a class="pager-older" href="${older ? "./" + older.slug + ".html" : "./index.html"}"><span>更早</span>${older ? escape(older.title) : "回到文章列表"}</a>
@@ -534,7 +551,8 @@ ${directory}${directory || posts.length ? sections.join("\n") : '<p class="empty
       description: post.summary || post.title,
       canonical: SITE + "blog/" + post.slug + ".html",
       ogType: "article",
-      cover, body, extraHead
+      // 独立样式在公共排版之后加载，其他页面不请求导读资源。
+      cover, body, extraHead: guide ? '<link rel="stylesheet" href="../assets/guide.css">\n' + extraHead : extraHead
     }));
   };
 

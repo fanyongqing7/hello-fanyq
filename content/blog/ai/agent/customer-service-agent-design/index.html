@@ -1,0 +1,90 @@
+<!--
+title: 如何设计一个智能客服Agent系统？
+date: 2026-11-18
+summary: 电商客服能回答退款规则，不代表它能执行退款。把意图映射、知识检索与动作授权分开，按业务风险决定何时调用工具、要求确认或转交人工。
+tags: [Agent, 智能客服, 风险控制, 技术导读]
+draft: false
+-->
+
+<div class="guide">
+<section>
+<h2>写在前面</h2>
+<p>最贵的一次事故，通常不是模型答错了商品参数，而是它把"退款"说成了"退了"——用户截个图，投诉就到了。</p>
+<p>这类系统做演示时看着都很顺，一上量就开始漏。问题往往不在模型不够聪明，而在没人先把一件事划清楚：<strong>哪些判断可以交给模型，哪些必须让代码说了算。</strong></p>
+<p>带着这条主线回看需求。首先需要明确智能客服的需求和能力范围有哪些？以电商为例，智能客服一般需要解决用户的商品搜索、订单咨询与退款等需求。因此一个智能客服至少需要有商品信息探查、客户咨询知识库问答、订单处理工具集以及转人工等相关能力。</p>
+<p>需求定了，再分析一次用户请求的过程：</p>
+<figure><a href="./images/01.webp"><img alt="从用户请求、识别意图、检索执行到结果反馈和质量监控的流程" height="382" loading="lazy" src="./images/01.webp" width="1080"/></a></figure>
+<p>以上这个流程中用到各种能力，如鉴权、限流、大模型接入、工具、检索RAG、数据库、记忆、MCP、Skills封装等等，可能每一步都会依赖其中的某几个能力。如果这些能力杂糅到每一步中，那么我们的Agent服务将是一个大泥团，因此必须做架构分层。</p>
+<p>整套系统的设计原则只有一句：越靠近钱和履约的层，越不能用模型自由发挥。 后面每一节都在回答这句话在不同层怎么落地。</p>
+</section>
+<section>
+<h2>明确设计范围</h2>
+<p>架构长什么样，取决于三个前置判断。这三问没有标准答案，但答晚一步的代价是整层返工。</p>
+<p>在此之前，我们需要提几个问题？</p>
+<p><strong>1.是否需要多Agent起步？</strong></p>
+<p>多 Agent 带来的是上下文传递损耗和调试难度，收益要到业务线足够多、单个 Agent 的工具集超过 15 个才显现。早期用单 Agent + 强工作流 + 清晰工具边界，收益更直接。</p>
+<p><strong>2.是否做转人工坐席Copilot？</strong></p>
+<p>不做坐席Copilot的话转人工之后需要坐席依然需要重新阅读消息列表、查订单、确认处理流程等工作，人工压力没有下降。做的话，需要将机器人已经做完的工作在坐席打字时推荐下一步该查什么、该说什么，不靠坐席自己看聊天记录猜。这部分可以规划，后期实现。</p>
+<p><strong>3.什么交给LLM什么必须系统自己确定？</strong></p>
+<p>如果模型自己决定下一步调什么工具、能不能退款——这在电商场景必然出事：模型既当裁判又当运动员。必须依赖业务数据事实做判断。核心做法应该是将不确定的内容如意图识别交给LLM，需要确定业务规则等内容交给业务代码。</p>
+</section>
+<section>
+<h2>概要设计分析</h2>
+<p>边界钉死了，接着看数据在这条边界上实际怎么流。</p>
+<p>下面这张图说明一次请求在系统里实际怎么流动：</p>
+<figure><a href="./images/02.webp"><img alt="一次用户请求在系统里的完整流转：请求最先进入消息接入模块，完成归一化与鉴权后送入意图+槽位识别模块，由大模型完成输出结构化处理。处理后的信息传入意图路由模块，判定属于知识路径、工具路径分支后，同步开展槽位填充检查，缺漏槽位将触发反向问询补充信息。流转至风险闸门模块后，系统会按动作完成风险定级，后续走转人工/拦截、执行动作的分支流程，最终由大模型完成回复的措辞排布生成对应回复。全链路的每一步操作都会写入Trace，全程留存意图、证据、工具入参出参、风险判定与模型版本等全量可追溯信息。" height="722" loading="lazy" src="./images/02.webp" width="1080"/></a><figcaption>图 1. 一次用户请求在系统里的完整流转路径，以及每一步写入 Trace 的可追溯信息</figcaption></figure>
+<aside class="note"><p>两条贯穿全文的硬规矩</p><p><strong>意图路由必须是查表而非让模型自由决策</strong>，以及<strong>知识必须按结构化程度分流</strong>，不能一股脑塞进向量库。</p></aside>
+</section>
+<section>
+<h2>意图识别</h2>
+<p>链路上第一个决定成败的环节就是意图路由，所以先说它。</p>
+<p><strong>意图路由必须查表</strong>：原因是意图错了，后面全错，所以它必须受<strong>白名单约束</strong>。在电商场景<strong>对于风险类操作</strong>，如"多少钱能退"这类问题是促销引擎的职责，不能由LLM自由发挥。模型的正确行为是调工具拿到结果，然后复述。</p>
+<p>规矩讲完，先看意图体系本身怎么切。电商客服最容易犯的错是把<strong>"咨询型"</strong>和<strong>"执行型"</strong>意图混在一起——这两者的风险等级（看下文的动作分级）完全不同，必须在路由层就分开。</p>
+<figure><a href="./images/03.webp"><img alt="咨询型意图与执行型意图的切分" height="599" loading="lazy" src="./images/03.webp" width="1080"/></a><figcaption>图 2. 咨询型意图与执行型意图必须在路由层就分开</figcaption></figure>
+<p>切分原则确定之后，落成清单。意图清单本身是一张业务契约表，不是模型提示词里的几句话。电商客服的典型意图大致长这样：</p>
+<table><caption>表 1. 电商客服典型意图清单（原文内嵌表格）</caption><thead><tr><th>意图 ID</th><th>触发场景</th><th>必需槽位</th><th>可选槽位</th><th>下游</th></tr></thead><tbody><tr><td>order.status.query</td><td>订单到哪了</td><td>order_id</td><td>—</td><td>查订单 + 物流</td></tr><tr><td>refund.eligibility</td><td>这个能退吗</td><td>order_id</td><td>sku_id</td><td>查售后规则</td></tr><tr><td>refund.execute</td><td>帮我退</td><td>order<em>id、refund</em>amount</td><td>reason、sku_id</td><td>L2 闸门</td></tr><tr><td>logistics.track</td><td>快递到哪了</td><td>order<em>id 或 waybill</em>no</td><td>—</td><td>查物流</td></tr><tr><td>address.modify</td><td>改地址</td><td>order<em>id、new</em>address</td><td>—</td><td>L1 闸门</td></tr><tr><td>invoice.apply</td><td>开发票</td><td>order<em>id、invoice</em>type</td><td>title、tax_no</td><td>建工单</td></tr><tr><td>price.protect.query</td><td>能退差价吗</td><td>order_id</td><td>—</td><td>促销引擎</td></tr><tr><td>complaint.escalate</td><td>投诉/曝光</td><td>—</td><td>topic</td><td>转人工</td></tr></tbody></table>
+<p>契约表有了，落地时还有三个坑。</p>
+<p><strong>意图识别必须注意的几点</strong>：</p>
+<p>1、<strong>未知意图必须显式处理</strong>：模型一定会说出白名单外的意图，代码里要对此处理返回 None并走澄清或转人工。</p>
+<p>2、<strong>多意图的拆解在代码里做，不在模型里做</strong>：模型输出 <code>["refund.eligibility", "shipping_fee.policy"]</code> 这样的列表，然后由编排层决定顺序：先查资格（结果影响运费责任），再答运费。顺序依赖业务规则，不该让模型决定。</p>
+<p>3、<strong>槽位抽取要校验</strong>。从话里抽出执行该意图所需的参数，但抽出来不等于能用，还得经过校验才能用。</p>
+</section>
+<section>
+<h2>知识检索</h2>
+<p>意图决定走哪条路，接下来决定路上到底能取回什么。</p>
+<p><strong>知识必须分类存储</strong>：原因是电商客服的知识有三种物理形态——<strong>结构化事实</strong>如订单宽表、<strong>文档语义</strong>如商品手册、<strong>实时状态</strong>如售后工单进度，混在一起检索必然出幻觉。</p>
+<figure><a href="./images/04.webp"><img alt="知识的三种物理形态与检索分流" height="674" loading="lazy" src="./images/04.webp" width="1080"/></a><figcaption>图 3. 结构化事实、文档语义、实时状态三类知识分别检索</figcaption></figure>
+</section>
+<section>
+<h2>风险合规</h2>
+<p>知道要做什么、能查到什么之后，还剩最后一道判断：这件事能不能真做。</p>
+<p><strong>风险闸门分级</strong>：电商客服的风险不是内容风险，是<strong>动作风险</strong>：模型把"退款"说成"退了"，用户将截图投诉。可以根据动作是否产生副作用分为<strong>L0 查询、L1 可逆写、L2 不可逆写、L3 高危</strong>四档动作等级。</p>
+<figure><a href="./images/05.png"><img alt="按动作副作用划分的风险闸门分级" height="702" loading="lazy" src="./images/05.png" width="1080"/></a><figcaption>图 4. 按动作是否产生副作用划分的四档风险等级</figcaption></figure>
+<p>四档等级和前面的意图清单正好对得上——清单"下游"列里的 L1、L2 闸门，就是按这张分级表挂上去的：</p>
+<table><caption>表 2. 四档动作等级与意图清单的对应关系</caption><thead><tr><th>动作等级</th><th>判定标准</th><th>文中对应例子</th></tr></thead><tbody><tr><td>L0 查询</td><td>不产生副作用</td><td>order.status.query、logistics.track</td></tr><tr><td>L1 可逆写</td><td>有副作用但可回退</td><td>address.modify</td></tr><tr><td>L2 不可逆写</td><td>产生不可回退的副作用</td><td>refund.execute</td></tr><tr><td>L3 高危</td><td>高危动作</td><td>走转人工/拦截分支</td></tr></tbody></table>
+</section>
+<section>
+<h2>会话记忆存储</h2>
+<p>闸门之后，最后一块拼图是<strong>多轮状态与记忆</strong>。电商客服的复杂度几乎全部集中在"上下文丢失"上：用户三轮前说过订单号，第五轮又提退款，系统不该让他重报一遍。LangGraph 的 checkpoint 机制就是解决这个的，会话记忆与存储设计如下：</p>
+<figure><a href="./images/06.png"><img alt="会话记忆与存储设计" height="630" loading="lazy" src="./images/06.png" width="1080"/></a><figcaption>图 5. 基于 checkpoint 机制的多轮状态与记忆存储设计</figcaption></figure>
+</section>
+<section>
+<h2>评测与运营</h2>
+<p>链路拼齐了，但系统能不能长期不出事，取决于另一件事——企业级和 demo 级的真正分水岭在评测体系：</p>
+<ul><li><strong>离线评测集</strong> — 从历史真实会话构建，标注期望意图、期望槽位、期望工具调用、期望证据。1000～5000 条起步，每次改 prompt 或换模型必须回归。</li><li><strong>分类指标</strong> — 意图准确率、槽位 F1、工具选择准确率、参数准确率、证据引用率。工具选择准确率是最关键的单一指标，它直接决定是否会出现"本该退款却查了物流"。</li><li><strong>端到端指标</strong> — 首次解决率、转人工率、平均会话轮数、单次会话成本、P95 首响延迟。</li><li><strong>红线指标</strong> — L2 及以上动作的未授权执行次数，目标必须严格为 0，不设"可接受阈值"。</li><li><strong>持续回流</strong> — 人工转接的会话自动进入待标注池；标注后进入评测集。转人工原因分类（知识缺失/工具缺失/模型误判/用户情绪）反哺到不同的治理动作。</li></ul>
+<aside class="warn"><p>唯一没有灰区的指标</p><p>L2 及以上动作的未授权执行次数，目标必须严格为 0，不设"可接受阈值"。</p></aside>
+</section>
+<section>
+<h2>整体架构</h2>
+<p>前面每一层的职责讲完，可以合成一张全景图了。</p>
+<p>整套系统按职责切成六层，关键设计原则是：<strong>越靠近钱和履约的层，越不能用模型自由发挥。</strong></p>
+<figure><a href="./images/07.png"><img alt="按职责切分的六层整体架构" height="878" loading="lazy" src="./images/07.png" width="1080"/></a><figcaption>图 6. 按职责切分的六层整体架构</figcaption></figure>
+</section>
+<section>
+<h2>写在最后</h2>
+<p>回到开头那句投诉。把六层从头到尾捋一遍，真正拦住事故的从来不是更强的模型，而是三条不让步的规矩：</p>
+<aside class="ok"><p>三条落地清单</p><ul><li>意图路由<strong>查表</strong>，不靠模型自由决策；</li><li>知识<strong>按结构化程度分流</strong>，不能一股脑塞进向量库；</li><li>动作<strong>按副作用分 L0～L3</strong>，L2 及以上未授权执行次数必须是 0。</li></ul></aside>
+<p>如果你正在做类似系统，可以拿这三条对着自己的架构逐层过一遍：哪一层把判断权交给了模型，那里大概率就是下一个故障点。</p>
+</section>
+<p class="source">原文来自微信公众号 · 步雪飞AI笔记 · 乌央乌央老板，<a href="https://mp.weixin.qq.com/s/MwwLONz1avWCQ4wvTdAc-A" rel="noopener noreferrer">如何设计一个智能客服Agent系统？</a>。</p>
+</div>

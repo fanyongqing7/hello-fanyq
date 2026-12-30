@@ -1,0 +1,166 @@
+<!--
+title: 【JVM】垃圾回收算法 && 垃圾回收器 && 一个对象的生命周期
+date: 2026-04-26
+summary: 从 GC Roots 出发可以判断对象是否仍然可达。复制、清除和整理三种做法各有空间与时间成本，这些取舍也体现在 CMS 和 G1 的回收过程里。
+tags: [JVM, 垃圾回收, CMS, G1, 技术导读]
+-->
+
+<div class="guide">
+<section>
+<h2 id="59mhq">垃圾回收 GC</h2>
+<p><strong>垃圾回收机制</strong>是 <code>JVM</code> 自动管理内存的一种能力，<strong>主要负责清除不再使用的对象</strong>，从而避免内存泄漏或溢出。其目标就是：</p>
+<ul><li>回收不再被引用的对象<strong>（以对象为单位进行回收）</strong></li><li>清理内存空间</li><li>保证程序长期运行的稳定性</li></ul>
+<p><strong>垃圾回收主要是在 <u>堆</u>、<u>方法区</u> 中执行</strong>，其它的内存区域不需要回收，如下表所示：</p>
+<table><thead><tr><th>内存区域</th><th>是否 GC 管理</th><th>是否参与回收</th></tr></thead><tbody><tr><td>堆</td><td>✅ 是</td><td>✅ 主要回收对象分配区域</td></tr><tr><td>方法区（元空间）</td><td>✅ 是</td><td>✅ 常量池、类型信息、静态变量</td></tr><tr><td>虚拟机栈/本地方法栈/程序计数器</td><td>❌ 否</td><td>❌ 线程执行过程中自动回收</td></tr></tbody></table>
+</section>
+
+<section>
+<h2 id="23m7f">哪些对象应该被回收❓❓❓</h2>
+<h3 id="dvp97">① 引用计数算法（已被淘汰）</h3>
+<p>每个对象都有一个引用计数器，每当有一个地方引用它，计数器就加一；每当引用失效时，则计数器就减一；只要计数器为 <code>0</code>，则说明该对象不再被使用，此时就回收该对象！</p>
+<p>引用计数法实现简单，判定效率也比较高，在大部分情况下都是一个不错的算法。比如 <code>Swift</code> 就采用该算法进行内存管理。</p>
+<p>缺点如下所示：</p>
+<ol><li>需要额外的内存存储引用计数</li><li>存在<strong>循环引用</strong>的问题</li></ol>
+<pre><code>class Test {
+    Test t;
+}
+
+Test a = new Test();
+Test b = new Test();
+a.t = b;
+b.t = a;
+
+// 下面将a、b变成null之后，由于内部的t还存在各自的引用，等待对方释放，但是又不释放自己的引用
+// 就造成了循环引用问题，导致内存泄漏
+a = null;
+b = null;</code></pre>
+<h3 id="48d5j">② 可达性分析法（Reachability Analysis）⭐⭐⭐</h3>
+<p>可达性分析法是 <code>Java</code> 采用的判断对象是否需要回收的算法！</p>
+<p>原理：从一组叫作 <strong><code>GC Roots</code></strong> 的节点出发，向下搜索对象引用链。如果对象不能通过任何路径被 <code>GC Roots</code> 到达，就认为它 "不可达"，则可被回收。</p>
+<p>这种方法<strong>不会出现循环引用的问题</strong>，但相比引用计数算法来说，<strong>时间开销会大一些</strong>，因为需要遍历这颗树来判断可达性！</p>
+<figure><a href="./images/01.png"><img src="./images/01.png" alt="从 GC Roots 出发追踪对象可达性" width="673" height="467" loading="lazy" decoding="async"></a></figure>
+<p><code>GC Roots</code> 包括：</p>
+<ol><li><strong>虚拟机</strong><strong>栈中的引用：</strong>当前线程栈帧里的局部变量</li><li><strong>方法区中的静态变量：</strong><code>static</code> 引用的对象</li><li><strong>方法区中的常量：</strong>常量池中的引用</li><li><strong>本地方法栈（JNI）中的引用</strong></li><li><strong>正在运行的线程对象本身</strong></li><li><strong>JVM 内部保留的对象</strong><ol><li>如 Class 对象、异常对象等</li></ol></li></ol>
+</section>
+
+<section>
+<h2 id="8q6j4">垃圾回收算法</h2>
+<p>通过上面确认了哪些对象应该被回收之后，就要进行垃圾对象的回收了！</p>
+<p>下面是常见的垃圾回收算法：</p>
+<table><thead><tr><th>算法</th><th>简介</th><th>适用场景</th></tr></thead><tbody><tr><td>复制算法</td><td>把活的对象从一块复制到另一块</td><td>新生代，效率高</td></tr><tr><td>标记-清除</td><td>标记存活对象，清除未标记对象</td><td>老年代</td></tr><tr><td>标记-整理</td><td>清除后移动存活对象，解决碎片</td><td>老年代</td></tr><tr><td>分代收集</td><td>结合上面其它算法，按对象生命周期长短分类处理</td><td>JVM 默认策略</td></tr></tbody></table>
+<h3 id="835m9">① 标记-清除算法</h3>
+<p>标记-清除算法是最基础的回收算法，后续回收算法都是基于该算法进行改进的。</p>
+<p>原理：首先标记所有需要回收的对象，然后在统一标记完成后回收所有被标记的对象。</p>
+<p>缺点：① <strong>会造成大量内存碎片</strong>，降低内存利用率。</p>
+<p>② 标记和清除的过程<strong>效率不高</strong>。</p>
+<figure><a href="./images/02.png"><img src="./images/02.png" alt="标记清除前后的对象分布和空闲碎片" width="925" height="485" loading="lazy" decoding="async"></a></figure>
+<h3 id="cdd6r">② 复制算法</h3>
+<p>"复制算法" 的出现是为了解决 "标记-清除算法" 的内存碎片问题。</p>
+<p>原理：将内存空间分为大小相等的两块，每次只使用其中的一块。当这块内存需要进行垃圾回收时，会将此区域中还存活的对象复制到另一块内存中，然后再把当前内存块进行清除。</p>
+<p>优点：<strong>避免了内存碎片问题</strong>。</p>
+<p>缺点：① <strong>浪费了大量内存空间</strong>。</p>
+<p>② 如果存活对象非常多的话，<strong>复制开销会很大</strong>。</p>
+<figure><a href="./images/03.png"><img src="./images/03.png" alt="复制收集时两块内存交替使用" width="845" height="677" loading="lazy" decoding="async"></a></figure>
+<blockquote><p><strong>现在的商用虚拟机（包括 <code>HotSpot</code>）都是采用 复制算法</strong> <strong>来 回收新生代</strong>！<br>新生代中 <code>98%</code> 的对象都是 "朝生夕死" 的，所以并不需要按照 <code>1:1</code> 的比例来划分内存空间，而是将新生代内存分为一块较大的 <code>Eden</code> 空间（伊甸园）和两块较小的 <code>Survivor</code> 空间（幸存者），每次使用 <code>Eden</code> 和其中一块 <code>Survivor</code>（两个 <code>Survivor</code> 区域一个称为 <code>From</code> 区，另一个称为 <code>To</code> 区域）。<br>当回收时，将 <code>Eden</code> 和 <code>Survivor</code> 中还存活的对象一次性复制到另一块 <code>Survivor</code> 空间上，最后清理掉 <code>Eden</code> 和刚才用过的 <code>Survivor</code> 空间。<br>当 <code>Survivor</code> 空间不够用时，需要依赖老年代内存进行分配担保。<br><code>HotSpot</code> 默认 <code>Eden</code> 与 <code>Survivor</code> 的大小比例是 <code>8:1</code>，也就是说 <code>Eden:From:To = 8:1:1</code>。所以每次新生代可用内存空间为整个新生代容量的 <code>90%</code>，而剩下的 <code>10%</code> 用来存放回收后存活的对象。<br><code>HotSpot</code> 实现的复制算法流程如下：</p></blockquote>
+<ol><li>当 <code>Eden</code> 区满的时候，会触发第一次 <code>MinorGC</code>，把还活着的对象拷贝到 <code>Survivor From</code> 区；</li><li>当 <code>Eden</code> 区再次触发 <code>MinorGC</code> 的时候，会扫描 <code>Eden</code> 区和 <code>From</code> 区域，对两个区域进行垃圾回收，经过这次回收后还存活的对象，则直接复制到 <code>To</code> 区域，并将 <code>Eden</code> 和 <code>From</code> 区域清空。</li><li>当后续 <code>Eden</code> 又发生 <code>MinorGC</code> 时，会对 <code>Eden</code> 和 <code>To</code> 区域进行垃圾回收，存活的对象复制到 <code>From</code> 区域，并将 <code>Eden</code> 和 <code>To</code> 区域清空。</li><li>部分对象会在 <code>From</code> 和 <code>To</code> 区域中复制来复制去，如此交换 <code>15</code> 次（由 <code>JVM</code> 参数 <code>MaxTenuringThreshold</code> 决定，这个参数默认是 <code>15</code>)，最终如果还是存活，就存入到老年代。</li></ol>
+<figure><a href="./images/04.png"><img src="./images/04.png" alt="新生代对象在 Eden、Survivor 区和老年代间迁移" width="756" height="377" loading="lazy" decoding="async"></a></figure>
+<h3 id="euks8">③ 标记-整理算法</h3>
+<p>由于 "复制算法" 的拷贝操作在对象存活率比较高的时候开销很大，效率会很低，所以老年代不能采用 "复制算法"，而是针对 <strong>老年代 </strong>的特点，采用 "标记-整理算法"。</p>
+<p>原理：标记过程和 "标记-清除算法" 是一样的，不同在于 "标记-整理算法" 不是直接对可回收对象进行清除，而是采用类似压缩数组元素的方式，把所有存活对象都往一侧移动，然后直接清除掉端边界以外的内存。</p>
+<p>优点：① <strong>避免了内存碎片问题</strong></p>
+<p>② <strong>避免了 "复制算法" 中了内存浪费问题</strong></p>
+<p>缺点：<strong>搬运对象的开销大</strong></p>
+<figure><a href="./images/05.png"><img src="./images/05.png" alt="标记整理前后对象分布的变化" width="856" height="433" loading="lazy" decoding="async"></a></figure>
+<h3 id="528oe">④ 分代算法</h3>
+<p>分代算法实际上只是做了一个分区，把内存空间划分为新生代、老年代，然后针对两者采用不同的回收算法处理，目前大部分的 <code>JVM</code> 垃圾回收都采用了这种思想！</p>
+<p>在 <strong>新生代 </strong>中每次垃圾回收都有大批对象死去，只有少量存活，因此我们采用 "<strong>复制算法</strong>"。</p>
+<p>而 <strong>老年代 </strong>中对象存活率高、没有额外空间对它进行分配担保，就必须采用 "<strong>标记-清理</strong>" 或者 "<strong>标记-整理</strong>" 算法。</p>
+<ol><li><strong><code>Minor GC</code>（新生代 GC）</strong><ol><li>指发生在新生代的垃圾收集。由于 Java 对象大多具有 "朝生夕灭" 的特性，<code>Minor GC</code> 发生得非常频繁。新生代通常采用 <strong>复制算法</strong> 进行回收，只需要处理少量存活对象，因此 <strong>回收速度较快，停顿时间相对较短</strong>。</li></ol></li><li><strong><code>Full GC</code>（全堆 GC）</strong><ol><li>指对 <strong>整个 Java 堆（包括新生代和老年代），并且通常还包括方法区（Metaspace）</strong>进行的垃圾收集。<code>Full GC</code> 往往由老年代空间不足、Metaspace 不足或并发回收失败等原因触发。</li><li><strong>一次 <code>Full GC</code> 通常会伴随 <code>Stop-The-World</code>，其执行时间显著长于 <code>Minor GC</code>，在生产环境中应尽量避免频繁发生</strong>。</li><li><code>Full GC</code> 并没有固定算法，具体取决于垃圾回收器实现。<ul><li>在传统的 <code>Serial Old</code> 和 <code>Parallel Old</code> 中，<code>Full GC</code> 通常采用 <strong>标记-整理</strong> 算法，以避免老年代内存碎片。</li><li><code>CMS</code> 在正常回收阶段使用 <strong>标记-清除</strong>，但并发失败后会退化为基于 <strong>标记-整理</strong> 的 <code>Full GC</code>。</li><li><code>G1</code> 的 <code>Full GC</code> 是兜底机制，同样采用 <strong>标记-整理</strong>，但性能较差，因此生产环境应尽量避免。</li></ul></li></ol></li></ol>
+<figure><a href="./images/06.png"><img src="./images/06.png" alt="堆中的 Eden、S0、S1 和老年代区域" width="502" height="197" loading="lazy" decoding="async"></a></figure>
+<p><strong>原理大概如下所示：</strong></p>
+<ol><li>堆内存为两个区：新生代、老年代</li><li>新生代默认占堆内存的 <code>1/3</code>，老年代默认占堆内存的 <code>2/3</code></li><li>新生代又分为 <code>Eden</code> 区、<code>Survivor From</code> 区、<code>Survivor To</code> 区默认比例是 <code>8:1:1</code></li><li>工作过程：<ol><li>所有新创建的对象都在 <code>Eden</code> 区，当 <code>Eden</code> 区内存满后将 <code>Eden</code> 区和 <code>Survivor From</code> 区存活的对象复制到 <code>Survivor To</code>区；</li><li>清空 <code>Eden</code> 区与 <code>Survivor From</code> 区；</li><li>同时 <code>Survivor From</code> 与 <code>Survivor To</code> 分区进行交换；</li><li>每次 <code>Minor GC</code> 存活对象年龄加 <code>1</code>，当年龄达到 <code>15</code>（默认值）岁时，被移到老年代；</li><li>当 <code>Eden</code> 的空间无法容纳新创建的对象时，这些对象直接被移至老年代；</li><li>当老年代空间占用达到阈值时，触发 <code>Major GC</code>；</li><li>以上流程循环执行。</li></ol></li></ol>
+</section>
+
+<section>
+<h2 id="cmlr3">垃圾回收器</h2>
+<p>如果说上面我们讲的收集算法是内存回收的方法论，那么<strong>垃圾收集器就是内存回收的具体实现</strong>。</p>
+<p>垃圾收集器的作用：垃圾收集器是为了保证程序能够正常、持久运行的一种技术，它是将程序中不用的死亡对象也就是垃圾对象进行清除，从而保证了新对象能够正常申请到内存空间。</p>
+<p>以下这些收集器是 <code>HotSpot</code> 虚拟机随着不同版本推出的重要的垃圾收集器：</p>
+<figure><a href="./images/07.png"><img src="./images/07.png" alt="HotSpot 新生代与老年代收集器的组合" width="698" height="473" loading="lazy" decoding="async"></a></figure>
+<p>上图展示了七种作用于不同分代的收集器，如果两个收集器之间存在连线，就说明他们之间可以搭配使用。所处的区域，表示它是属于新生代收集器还是老年代收集器。</p>
+<p>自从有了 <code>Java</code>，就有了垃圾收集器，这么多垃圾收集器其实是历史发展的产物。最早的垃圾收集器为 <code>Serial</code>，也就是串行执行的垃圾收集器，<code>SerialOld</code> 为串行的老年代收集器，而随着时间的发展，为了提升更高的性能，于是有了 <code>Serial</code> 多线程版的垃圾收集器 <code>ParNew</code>。后来人们想要更高吞吐量的垃圾收集器，吞吐量是指单位时间内成功回收垃圾的数量，于是就有了吞吐量优先的垃圾收集器 <code>ParallelScavenge</code>（吞吐量优先的新生代垃圾收集器）和 <code>ParallelOld</code>（吞吐量优先的老年代垃圾收集器）。随着技术的发展后来又有了 <code>CMS</code>（<code>ConcurrentMarkSweep</code>）垃圾收集器，<code>CMS</code> 可以兼顾吞吐量和以获取最短回收停顿时间为目标的收集器，在 <code>JDK1.8</code> 之前 <code>BS</code> 系统的主流垃圾收集器，而在 <code>JDK1.8</code> 之后，出现了第一个既不完全属于新生代也不完全属于老年代的垃圾收集器 <code>G1</code>（<code>GarbageFirst</code>)，<code><strong>G1</strong></code><strong> 提供了基本不需要停止程序就可以收集垃圾的技术</strong>。</p>
+<h3 id="9dses">① Serial（新生代收集器，串行GC）</h3>
+<p><code>Serial</code> 收集器是最基本、发展历史最悠久的收集器，在 <code>JDK1.3.1</code> 之前是虚拟机新生代收集的唯一选择。</p>
+<p>这个收集器是一个单线程的收集器，但它的 "单线程" 的意义并不仅仅说明它只会使用一个 <code>CPU</code> 或一条收集线程去完成垃圾收集工作，更重要的是在它进行垃圾收集时，必须暂停其他所有的工作线程，直到它收集结束(<code>Stop The World</code>，译为停止整个程序，简称 <code>STW</code>)。</p>
+<p>优势：采用 <strong>复制算法</strong>，简单而高效（与其他收集器的单线程比），对于限定单个 <code>CPU</code> 的环境来说，<code>Serial</code> 收集器由于没有线程交互的开销，专心做垃圾收集自然可以获得最高的单线程收集效率。实际上到现在为止：它依然是虚拟机运行在 <code>Client</code> 模式下的默认新生代收集器。</p>
+<figure><a href="./images/08.png"><img src="./images/08.png" alt="Serial 和 Serial Old 的串行收集过程" width="889" height="323" loading="lazy" decoding="async"></a></figure>
+<h3 id="63b96">② ParNew（新生代收集器，并行GC）</h3>
+<p><strong><code>ParNew</code> 收集器是 <code>Serial</code> 收集器的多线程版本</strong>，除了使用多条线程进行垃圾收集之外，其余行为包括 <code>Serial</code> 收集器可用的所有控制参数、收集算法、<code>STW</code>、对象分配规则、回收策略等都与 <code>Serial</code> 收集器完全一样，在实现上，这两种收集器也共用了相当多的代码。</p>
+<p><code>ParNew</code> 收集器是许多运行在 <code>Server</code> 模式下的虚拟机中首选的新生代收集器。作为 <code>Server</code> 的首选收集器之中有一个与性能无关的很重要的原因是：除了 <code>Serial</code> 收集器外，目前只有它能与 <code>CMS</code> 收集器配合工作。</p>
+<blockquote><p>在 <code>JDK1.5</code> 时期，<code>HotSpot</code> 推出了一款在强交互应用中几乎可认为有划时代意义的垃圾收集器：<code>CMS</code> 收集器，这款收集器是 <code>HotSpot</code> 虚拟机中第一款真正意义上的并发收集器，它第一次实现了让垃圾收集线程与用户线程同时工作。<br>不幸的是，<code>CMS</code> 作为老年代的收集器，却无法与 <code>JDK1.4.0</code> 中已经存在的新生代收集器 <code>Parallel Scavenge</code> 配合工作，所以在 <code>JDK1.5</code> 中使用 <code>CMS</code> 来收集老年代的时候，新生代只能选择 <code>ParNew</code> 或者 <code>Serial</code> 收集器中的一个。</p></blockquote>
+<p>与 <code>Serial</code> 收集器对比，<code>ParNew</code> 收集器在单 <code>CPU</code> 的环境中绝对不会有比 <code>Serial</code> 收集器更好的效果，甚至由于存在线程交互的开销，该收集器在通过超线程技术实现的两个 <code>CPU</code> 的环境中都不能百分之百地保证可以超越 <code>Serial</code> 收集器。然而，随着可以使用的 <code>CPU</code> 的数量的增加，它对于 <code>GC</code> 时系统资源的有效利用还是很有好处的。</p>
+<figure><a href="./images/09.png"><img src="./images/09.png" alt="ParNew 与 Serial Old 的工作过程" width="891" height="319" loading="lazy" decoding="async"></a></figure>
+<h3 id="9blc9">③ Parallel Scavenge（新生代收集器，并行GC）</h3>
+<p><code>Parallel Scavenge</code> 收集器是一个新生代收集器，它也是使用 <strong>复制算法</strong> 的收集器，也是并行的多线程收集器。它使用两个参数来控制吞吐量：</p>
+<pre><code>XX:MaxGCPauseMillis 控制最大的垃圾收集停顿时间
+XX:GCRatio          直接设置吞吐量的大小</code></pre>
+<p>直观上，只要最大的垃圾收集停顿时间越小，吞吐量就越高，但是 <code>GC</code> 停顿时间的缩短是以牺牲吞吐量和新生代空间作为代价的。比如原来 <code>10s</code> 收集一次，每次停顿 <code>100ms</code>，现在变成 <code>5s</code> 收集一次，每次停顿 <code>70ms</code>。停顿时间下降的同时，吞吐量也下降了。</p>
+<p>应用场景：停顿时间越短就越适合需要与用户交互的程序，良好的响应速度能提升用户体验；而高吞吐量则可以高效率地利用 <code>CPU</code> 时间，尽快完成程序的运算任务，主要适合在后台运算而不需要太多交互的任务。</p>
+<p>它和其它收集器的对比如下所示：</p>
+<ol><li><code>Parallel Scavenge</code> 与 <code>CMS</code> 等收集器：<ol><li><code>ParallelScavenge</code> 收集器的特点是它的关注点与其他收集器不同，<code>CMS</code> 等收集器的关注点是尽可能地缩短垃圾收集时用户线程的停顿时间，而 <code>ParallelScavenge</code> 收集器的目标则是达到一个可控制的吞吐量。由于与吞吐量关系密切，<code>ParallelScavenge</code> 收集器也经常称为 "吞吐量优先" 收集器。</li></ol></li><li><code>Parallel Scavenge</code> 与 <code>ParNew</code> 收集器：<ol><li><code>ParallelScavenge</code> 收集器与 <code>ParNew</code> 收集器的一个重要区别是它具有自适应调节策略。</li></ol><blockquote><p><code>GC</code> 自适应的调节策略：<br><code>Parallel Scavenge</code> 收集器有一个参数 <code>-XX:+UseAdaptiveSizePolicy</code>。当这个参数打开之后，就不需要手工指定新生代的大小、<code>Eden</code> 与 <code>Survivor</code> 区的比例、晋升老年代对象年龄等细节参数了，<code>JVM</code> 会根据当前系统的运行情况收集性能监控信息，动态调整这些参数以提供最合适的停顿时间或者最大的吞吐量，这种调节方式称为 <code>GC</code> 自适应的调节策略。</p></blockquote></li></ol>
+<h3 id="13hh8">④ Serial Old（老年代收集器，串行GC）</h3>
+<p><strong><code>Serial Old</code> 是 <code>Serial</code> 收集器的老年代版本</strong>，它同样是一个<strong>单线程收集器</strong>，使用 <strong>"标记-整理"</strong> 算法。应用场景如下所示：</p>
+<ol><li><code>Client</code> 模式：<code>Serial Old</code> 收集器的主要意义也是在于给 <code>Client</code> 模式下的虚拟机使用。</li><li><code>Server</code> 模式：如果是 <code>Server</code> 模式，那么它主要还有两大用途：一种用途是在 <code>JDK1.5</code> 以及之前的版本中与 <code>Parallel Scavenge</code> 收集器搭配使用，另一种用途就是作为 <code>CMS</code> 收集器的后备预案，在并发收集发生 <code>Concurrent Mode Failure</code> 时使用。</li></ol>
+<h3 id="cujva">⑤ Parallel Old（老年代收集器，并行GC）</h3>
+<p><strong><code>Parallel Old</code> 是 <code>Parallel Scavenge</code> 收集器的老年代版本</strong>，<strong>使用多线程</strong>、<strong>"标记-整理"</strong> 算法。</p>
+<p>应用场景：在注重吞吐量以及 <code>CPU</code> 资源敏感的场合，都可以优先考虑 <code>Parallel Scavenge</code> 配合 <code>Parallel Old</code>收集器。</p>
+<p>这个收集器是在 <code>JDK1.6</code> 中才开始提供的，在此之前，新生代的 <code>Parallel Scavenge</code> 收集器一直处于比较尴尬的状态。原因是，如果新生代选择了 <code>Parallel Scavenge</code> 收集器，老年代除了 <code>Serial Old</code> 收集器外别无选择（<code>Parallel Scavenge</code> 收集器无法与 <code>CMS</code> 收集器配合工作)。由于老年代 <code>SerialOld</code> 收集器在服务端应用性能上表现不佳，使用了 <code>Parallel Scavenge</code> 收集器也未必能在整体应用上获得吞吐量最大化的效果，由于单线程的老年代收集中无法充分利用服务器多 <code>CPU</code> 的处理能力，在老年代很大而且硬件比较高级的环境中，这种组合的吞吐量甚至还不一定有 <code>ParNew</code> 加 <code>CMS</code> 的组合给力。直到 <code>Parallel Old</code> 收集器出现后，"吞吐量优先" 收集器终于有了比较名副其实的应用组合。</p>
+<figure><a href="./images/10.png"><img src="./images/10.png" alt="Parallel Scavenge 和 Parallel Old 的并行收集" width="911" height="443" loading="lazy" decoding="async"></a></figure>
+<h3 id="6pi9s">⑥ CMS（老年代收集器，并发GC）⭐⭐⭐</h3>
+<p><strong><code>CMS</code>（<code>Concurrent Mark Sweep</code>）收集器是一种以获取最短回收停顿时间为目标的收集器</strong>。目前很大一部分的 <code>Java</code> 应用集中在互联网站或者 <code>B/S</code> 系统的服务端上，这类应用尤其<strong>重视服务的响应速度</strong>，希望系统停顿时间最短，以给用户带来较好的体验，而 <code>CMS</code> 收集器就非常符合这类应用的需求！</p>
+<p><code>CMS</code> 收集器是基于 "<strong>标记-清除</strong>" 算法实现的，它的运作过程相对于前面几种收集器来说更复杂一些，整个过程分为四个步骤：</p>
+<ol><li><strong>初始标记</strong>：仅仅只是标记一下 <code>GCRoots</code> 能直接关联到的对象，速度很快，需要 <code>Stop The World</code>。</li><li><strong>并发标记</strong>：进行 <code>GCRoots Tracing</code> 的过程。</li><li><strong>重新标记</strong>：为了修正并发标记期间因用户程序继续运作而导致标记产生变动的那一部分对象的标记记录，这个阶段的停顿时间一般会比 <u>初始标记</u> 阶段稍长一些，但远比 <u>并发标记</u> 的时间短。仍然需要 <code>Stop The World</code>。</li><li><strong>并发清除</strong>：清除对象。</li></ol>
+<p>由于整个过程中耗时最长的 <u>并发标记</u> 和 <u>并发清除</u> 过程收集器线程都可以与用户线程一起工作，所以从总体上来说，<strong><code>CMS</code> 收集器的内存回收过程是与用户线程一起并发执行的</strong>。</p>
+<figure><a href="./images/11.png"><img src="./images/11.png" alt="CMS 并发工作阶段和停顿阶段" width="876" height="405" loading="lazy" decoding="async"></a></figure>
+<aside class="ok"><p><strong>优点：并发回收</strong>、<strong>低停顿</strong></p></aside>
+<p><strong>缺点：</strong></p>
+<ol><li><strong><code>CMS</code> 收集器对 <code>CPU</code> 资源非常敏感</strong><ol><li>其实面向并发设计的程序都对 <code>CPU</code> 资源比较敏感。在并发阶段，它虽然不会导致用户线程停顿，但是会因为占用了一部分线程（或者说 <code>CPU</code> 资源）而导致应用程序变慢，总吞吐量会降低。</li><li><code>CMS</code> 默认启动的回收线程数是 <code>(CPU数量+3)/4</code>，也就是当 <code>CPU</code> 在四个以上时，并发回收时垃圾收集线程不少于 <code>25%</code> 的 <code>CPU</code> 资源，并且随着 <code>CPU</code> 数量的增加而下降。但是当 <code>CPU</code> 不足四个时，<code>CMS</code> 对用户程序的影响就可能变得很大。</li></ol></li><li><strong><code>CMS</code> 收集器无法处理浮动垃圾</strong><ol><li><code>CMS</code> 收集器无法处理浮动垃圾，可能出现 <code>ConcurrentModeFailure</code> 失败而导致另一次 <code>FullGC</code> 的产生。</li><li>由于 <code>CMS</code> 并发清理阶段用户线程还在运行着，伴随程序运行自然就还会有新的垃圾不断产生，这一部分垃圾出现在标记过程之后，<code>CMS</code> 无法在当次收集中处理掉它们，只好留待下一次 <code>GC</code> 时再清理掉。这一部分垃圾就称为 "<strong>浮动垃圾</strong>"。</li><li>也是由于在垃圾收集阶段用户线程还需要运行，那也就还需要预留有足够的内存空间给用户线程使用，因此<code>CMS</code> 收集器不能像其他收集器那样等到老年代几乎完全被填满了再进行收集，需要预留一部分空间提供并发收集时的程序运作使用。</li><li>要是 <code>CMS</code> 运行期间预留的内存无法满足程序需要，就会出现一次 <code>ConcurrentModeFailure</code> 失败，这时虚拟机将启动后备预案：临时启用 <code>SerialOld</code> 收集器来重新进行老年代的垃圾收集，这样停顿时间就很长了。</li></ol></li><li><strong><code>CMS</code> 收集器会产生大量空间碎片</strong><ol><li><code>CMS</code> 是一款基于 "标记-清除" 算法实现的收集器，这意味着收集结束时会有大量空间碎片产生。空间碎片过多时，将会给大对象分配带来很大麻烦，往往会出现老年代还有很大空间剩余，但是无法找到足够大的连续空间来分配当前对象，不得不提前触发一次 <code>FullGC</code>。</li></ol></li></ol>
+<h3 id="fhvad">⑦ G1（唯一的全区域垃圾收集器）⭐⭐⭐</h3>
+<p><code>G1</code>（<code>Garbage First</code>）垃圾回收器是用在堆内存很大的情况下，<strong>将堆划分为多个 </strong><code><strong>Region</strong></code>，通过收益优先回收垃圾最多的区域。它支持并发标记和混合回收，显著减少 <code>Full GC</code> 的触发和停顿时间。</p>
+<p>新生代使用 <strong>复制算法</strong>，老年代采用 <strong>标记-整理</strong>。<code>Mixed GC</code> 回收 young + 部分 old，实现可预测停顿时间，是服务器端长时间运行应用的默认 GC。</p>
+<p><strong>设计理念</strong>：</p>
+<ul><li>不再严格分代（虽然仍有 young/old 概念）</li><li><strong>按 Region 划分堆</strong> → 可以回收 "收益最大" 的区域</li><li>主要解决老年代 GC 导致 <code>Full GC</code> 的问题</li></ul>
+<p><code>G1</code> 垃圾回收器回收 <code>region</code> 的时候基本不会 <code>STW</code>，而是基于 <code>most garbage</code> 优先回收的策略来对 <code>region</code> 进行垃圾回收的。（整体来看是基于 "标记-整理" 算法，从局部来看也就是两个 <code>region</code> 之间则是基于 "复制" 算法）</p>
+<p>无论如何，<code>G1</code> 收集器采用的算法都意味着一个 <code>region</code> 有可能属于 <code>Eden</code>、<code>Survivor</code> 或者 <code>Tenured</code> 内存区域。</p>
+<p>图中的 <code>E</code> 表示该 <code>region</code> 属于 <code>Eden</code> 内存区域，<code>S</code> 表示属于 <code>Survivor</code> 内存区域，<code>T</code> 表示属于 <code>Tenured</code> 内存区域，空白的表示未使用的内存空间。</p>
+<p><code>G1</code> 垃圾收集器还增加了一种新的内存区域，叫做 <code>Humongous</code> 内存区域，如图中的 <code>H</code> 块，这种内存区域主要用于存储大对象，即大小超过一个 <code>region</code> 大小 <code>50%</code> 的对象。</p>
+<figure><a href="./images/12.png"><img src="./images/12.png" alt="G1 将堆划分为不同用途的 Region" width="484" height="454" loading="lazy" decoding="async"></a></figure>
+<h4 id="ap170">G1 的 GC 策略（都会使用）</h4>
+<h5 id="2uitb">1️⃣Minor GC</h5>
+<ul><li><strong>作用</strong>：只回收 <strong>新生代（Eden + Survivor）</strong></li><li><strong>触发条件</strong>：Eden 空间不足</li><li><strong>特点</strong>：STW，停顿时间短，采用复制算法</li><li><strong>老年代</strong>：不会回收</li><li><strong>频率</strong>：最常见</li></ul>
+<h5 id="2l7g9">2️⃣Mixed GC</h5>
+<ul><li><strong>作用</strong>：回收 <strong>新生代 + 选定老年代 Region</strong></li><li><strong>触发条件</strong>：并发标记（Concurrent Mark）完成后</li><li><strong>特点</strong>：STW 停顿 + 并发辅助，停顿可控</li><li><strong>老年代</strong>：只回收垃圾最多的 Region</li><li><strong>频率</strong>：比 <code>Minor GC</code> 少，但比 <code>Full GC</code> 多</li></ul>
+<h5 id="3gagp">3️⃣Full GC（兜底）</h5>
+<ul><li><strong>作用</strong>：回收 <strong>整个堆（young + old）</strong></li><li><strong>触发条件</strong>：<ul><li><code>Mixed GC</code> 无法腾出足够空间</li><li>出现 <code>Humongous Objects</code></li><li>并发标记失败</li></ul></li><li><strong>特点</strong>：单线程标记-整理，停顿时间长</li><li><strong>频率</strong>：最少 → 尽量避免</li></ul>
+<figure><a href="./images/13.png"><img src="./images/13.png" alt="G1 的年轻代、混合和整堆收集" width="1010" height="540" loading="lazy" decoding="async"></a></figure>
+<h4 id="c53h8">年轻代垃圾收集</h4>
+<p>在 <code>G1</code> 垃圾收集器中，年轻代的垃圾回收过程使用 "<strong>复制</strong>" 算法。把 <code>Eden</code> 区和 <code>Survivor</code> 区的对象复制到新的 <code>Survivor</code> 区域。</p>
+<figure><a href="./images/14.png"><img src="./images/14.png" alt="G1 年轻代收集的对象复制路径" width="773" height="326" loading="lazy" decoding="async"></a></figure>
+<h4 id="c2f4l">老年代垃圾收集</h4>
+<p>对于老年代上的垃圾收集，<code>G1</code> 垃圾收集器也分为四个阶段：</p>
+<ol><li><strong>初始标记 Initial Mark（STW）</strong><ol><li>短暂停顿阶段（Stop-The-World），标记从 <code>GC Roots</code> 可直接访问的对象，主要是 young Region 的根对象和老年代直接引用的对象。</li><li>与 <code>CMS</code> 类似，<strong>但 </strong><code><strong>G1</strong></code><strong> 将其与 </strong><code><strong>Minor GC</strong></code><strong> 相结合</strong>，在触发 <code>Mixed GC</code> 或并发标记前同时完成初始标记，无需单独 STW。</li></ol></li><li><strong>并发标记 Concurrent Mark（并发）</strong><ol><li>并发标记整个堆的可达对象，同时统计每个 <code>Region</code> 的存活率，为 <code>Mixed GC</code> 或 <code>Cleanup</code> 阶段选择垃圾最多的 <code>Region</code> 做准备。</li><li>"Garbage First" 名字来源于 G1 优先回收垃圾最多的 <code>Region</code>，以最小化停顿时间。</li></ol></li><li><strong>最终标记 Remark（STW）</strong><ol><li>修正并发标记期间的对象引用变动，使用 <code>SATB</code>（Snapshot-At-The-Beginning）技术提高效率，保证新增可达对象不会被误回收。</li></ol></li><li><strong>筛选回收 Cleanup（STW）</strong><ol><li>回收垃圾最多的 <code>Region</code>，释放空间，准备下一轮 <code>Mixed GC</code>。</li><li><code>STW</code> 执行，但只针对被选中的 <code>Region</code>，而不是整个老年代。</li></ol></li></ol>
+<figure><a href="./images/15.png"><img src="./images/15.png" alt="G1 挑选区域进行混合回收" width="745" height="298" loading="lazy" decoding="async"></a></figure>
+<p><code>G1</code> 是一款面向服务端应用的垃圾收集器。<code>HotSpot</code> 开发团队赋予它的使命是未来可以替换掉 <code>JDK1.5</code> 中发布的 <code>CMS</code> 收集器。如果追求低停顿，<code>G1</code> 可以作为选择；如果追求吞吐量，<code>G1</code> 并不带来特别明显的好处。</p>
+<h4 id="fl5b3">G1 vs CMS 对比</h4>
+<table><thead><tr><th>特性</th><th>G1</th><th>CMS</th></tr></thead><tbody><tr><td>老年代回收</td><td>Mixed GC</td><td>并发标记-清除</td></tr><tr><td>Full GC</td><td>避免</td><td>容易触发</td></tr><tr><td>STW 时间</td><td>可控</td><td>不可控</td></tr><tr><td>内存碎片</td><td>标记-整理</td><td>可能有碎片 → 需要 Full GC</td></tr><tr><td>适用场景</td><td>长时间运行，响应要求可控</td><td>老、旧服务端应用</td></tr></tbody></table>
+</section>
+
+<section>
+<h2 id="1nmva">一个对象的一生⭐⭐⭐</h2>
+<p>我是一个普通的 Java 对象，我出生在 <code>Eden</code> 区，在 <code>Eden</code> 区我还看到和我长的很像的小兄弟，我们在 <code>Eden</code> 区中玩了挺长时间。有一天 <code>Eden</code> 区中的人实在是太多了，我就被迫去了 <code>Survivor</code> 区的 <code>From</code> 区（<code>S0</code>区），自从去了 <code>Survivor</code> 区，我就开始漂了，有时候在 <code>Survivor</code> 的 <code>From</code> 区，有时候在 <code>Survivor</code> 的 <code>To</code> 区（<code>S1</code>区），居无定所。</p>
+<p>直到我 <code>18</code> 岁的时候，爸爸说我成人了，该去社会上闯闯了。于是我就去了年老代那边，年老代里，人很多，并且年龄都挺大的，我在这里也认识了很多人。在老年代里，我生活了很多年（每次 <code>GC</code> 加一岁）然后被回收了。</p>
+<figure><a href="./images/16.png"><img src="./images/16.png" alt="对象从分配到晋升和回收的完整流程" width="1468" height="679" loading="lazy" decoding="async"></a></figure>
+</section>
+
+<p class="source">原文来自<a href="https://cloud.tencent.com/developer/article/2660716" rel="noopener noreferrer" target="_blank">腾讯云开发者社区 · lirendada</a>。作者声明，未经许可不得转载。</p>
+</div>

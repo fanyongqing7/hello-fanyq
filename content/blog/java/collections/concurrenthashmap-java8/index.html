@@ -1,0 +1,467 @@
+<!--
+title: Java8 ConcurrentHashMap源码解析
+date: 2021-02-02
+summary: Java 8 的 ConcurrentHashMap 用 CAS 写入空桶，发生哈希冲突时再锁住桶的头节点。扩容期间，写线程遇到转发节点时可以协助迁移数据。
+tags: [Java 集合, ConcurrentHashMap, CAS, 并发, 技术导读]
+-->
+
+<div class="guide">
+<section>
+<h2>存储结构</h2>
+<p>JDK1.8的实现已经摒弃了Segment的概念，而是直接用Node数组+链表+红黑树的数据结构来实现，并发控制使用synchronized和CAS来操作，整个看起来就像是优化过且线程安全的HashMap，虽然在JDK1.8中还能看到Segment的数据结构，但是已经简化了属性，只是为了兼容旧版本。</p>
+<figure><a href="./images/01.png"><img src="./images/01.png" alt="JDK 1.8 ConcurrentHashMap存储示意图" width="554" height="188" loading="lazy" decoding="async"></a><figcaption>JDK 1.8 ConcurrentHashMap存储示意图</figcaption></figure>
+<p>可以发现 JDK1.8 的 ConcurrentHashMap 相对于 Java7 来说变化比较大，不再是之前的 Segment 数组 + HashEntry 数组 + 链表，而是 Node 数组 + 链表 / 红黑树。当冲突链表达到一定长度时，链表会转换成红黑树。</p>
+</section>
+
+<section>
+<h2 id="3hiqv">基本属性</h2>
+<pre><code>// node数组最大容量：2^30=1073741824
+private static final int MAXIMUM_CAPACITY = 1 &lt;&lt; 30;
+// 默认初始值，必须是2的幕数
+private static final int DEFAULT_CAPACITY = 16;
+//数组可能最大值，需要与toArray()相关方法关联
+static final int MAX_ARRAY_SIZE = Integer.MAX_VALUE - 8;
+//并发级别，遗留下来的，为兼容以前的版本
+private static final int DEFAULT_CONCURRENCY_LEVEL = 16;
+// 负载因子
+private static final float LOAD_FACTOR = 0.75f;
+// 链表转红黑树阀值 &gt; 8 链表转换为红黑树
+static final int TREEIFY_THRESHOLD = 8;
+//树转链表阀值，小于等于6（tranfer时，lc、hc=0两个计数器分别++记录原bin、新binTreeNode数量，&lt;=UNTREEIFY_THRESHOLD 则untreeify(lo)）
+static final int UNTREEIFY_THRESHOLD = 6;
+static final int MIN_TREEIFY_CAPACITY = 64;
+private static final int MIN_TRANSFER_STRIDE = 16;
+private static int RESIZE_STAMP_BITS = 16;
+// 2^15-1，help resize的最大线程数
+private static final int MAX_RESIZERS = (1 &lt;&lt; (32 - RESIZE_STAMP_BITS)) - 1;
+// 32-16=16，sizeCtl中记录size大小的偏移量
+private static final int RESIZE_STAMP_SHIFT = 32 - RESIZE_STAMP_BITS;
+// forwarding nodes的hash值
+static final int MOVED     = -1;&#32;
+// 树根节点的hash值
+static final int TREEBIN   = -2;&#32;
+// ReservationNode的hash值
+static final int RESERVED  = -3;&#32;
+// 可用处理器数量
+static final int NCPU = Runtime.getRuntime().availableProcessors();
+//存放node的数组
+transient volatile Node&lt;K,V&gt;[] table;
+/*控制标识符，用来控制table的初始化和扩容的操作，不同的值有不同的含义
+ *当为负数时：-1代表正在初始化，-N代表有N-1个线程正在 进行扩容
+ *当为0时：代表当时的table还没有被初始化
+ *当为正数时：表示初始化或者下一次进行扩容的大小*/
+private transient volatile int sizeCtl;
+</code></pre>
+<aside class="note"><p>从源码中可以发现 ConcurrentHashMap 的初始化是通过自旋和 CAS 操作完成的。里面需要注意的是变量 sizeCtl ，它的值决定着当前的初始化状态。</p></aside>
+<ol><li>-1 说明正在初始化</li><li>-N 说明有N-1个线程正在进行扩容</li><li>表示 table 初始化大小，如果 table 没有初始化</li><li>表示 table 容量，如果 table　已经初始化。</li></ol>
+</section>
+
+<section>
+<h2 id="56dfm">put方法</h2>
+<pre><code>public V put(K key, V value) {
+    return putVal(key, value, false);
+}
+/** Implementation for put and putIfAbsent */
+final V putVal(K key, V value, boolean onlyIfAbsent) {
+    if (key == null || value == null) throw new NullPointerException();
+    int hash = spread(key.hashCode()); //两次hash，减少hash冲突，可以均匀分布
+    int binCount = 0;
+    for (Node&lt;K,V&gt;[] tab = table;;) { //对这个table进行迭代
+        Node&lt;K,V&gt; f; int n, i, fh;
+        //这里就是上面构造方法没有进行初始化，在这里进行判断，为null就调用initTable进行初始化，属于懒汉模式初始化
+        if (tab == null || (n = tab.length) == 0)
+            tab = initTable();
+        else if ((f = tabAt(tab, i = (n - 1) &amp; hash)) == null) {//如果i位置没有数据，就直接无锁插入
+            if (casTabAt(tab, i, null,
+                         new Node&lt;K,V&gt;(hash, key, value, null)))
+                break;                   // no lock when adding to empty bin
+        }
+        else if ((fh = f.hash) == MOVED)//如果在进行扩容，则先进行扩容操作
+            tab = helpTransfer(tab, f);
+        else {
+            V oldVal = null;
+            //如果以上条件都不满足，那就要进行加锁操作，也就是存在hash冲突，锁住链表或者红黑树的头结点
+            synchronized (f) {
+                if (tabAt(tab, i) == f) {
+                    if (fh &gt;= 0) { //表示该节点是链表结构
+                        binCount = 1;
+                        for (Node&lt;K,V&gt; e = f;; ++binCount) {
+                            K ek;
+                            //这里涉及到相同的key进行put就会覆盖原先的value
+                            if (e.hash == hash &amp;&amp;
+                                ((ek = e.key) == key ||
+                                 (ek != null &amp;&amp; key.equals(ek)))) {
+                                oldVal = e.val;
+                                if (!onlyIfAbsent)
+                                    e.val = value;
+                                break;
+                            }
+                            Node&lt;K,V&gt; pred = e;
+                            if ((e = e.next) == null) {  //插入链表尾部
+                                pred.next = new Node&lt;K,V&gt;(hash, key,
+                                                          value, null);
+                                break;
+                            }
+                        }
+                    }
+                    else if (f instanceof TreeBin) {//红黑树结构
+                        Node&lt;K,V&gt; p;
+                        binCount = 2;
+                        //红黑树结构旋转插入
+                        if ((p = ((TreeBin&lt;K,V&gt;)f).putTreeVal(hash, key,
+                                                       value)) != null) {
+                            oldVal = p.val;
+                            if (!onlyIfAbsent)
+                                p.val = value;
+                        }
+                    }
+                }
+            }
+            if (binCount != 0) { //如果链表的长度大于8时就会进行红黑树的转换
+                if (binCount &gt;= TREEIFY_THRESHOLD)
+                    treeifyBin(tab, i);
+                if (oldVal != null)
+                    return oldVal;
+                break;
+            }
+        }
+    }
+    addCount(1L, binCount);//统计size，并且检查是否需要扩容
+    return null;
+}
+</code></pre>
+<blockquote><p>put方法执行过程：</p></blockquote>
+<ol><li>计算Hash值</li><li>判断当前的table是否为空，如果为空则进行初始化操作。</li><li>table不为空则根据Hash值找到对应下标的节点</li><li>下标节点为空则通过cas将新节点放入，失败进入循环</li><li>如果为ForwardingNode类型，则表示当前其他线程正在扩容，则进入helpTransfer()协助扩容</li><li>如果不为空且是普通节点，则对节点上锁，往链表或者红黑树添加。</li><li>cas更新baseCount，并判断是否需要扩容</li></ol>
+<p>现在我们来对每一步的细节进行源码分析，在第一步中，符合条件会进行初始化操作，我们来看看initTable()方法</p>
+<pre><code>/**
+ * Initializes table, using the size recorded in sizeCtl.
+ */
+private final Node&lt;K,V&gt;[] initTable() {
+    Node&lt;K,V&gt;[] tab; int sc;
+    while ((tab = table) == null || tab.length == 0) {//空的table才能进入初始化操作
+        if ((sc = sizeCtl) &lt; 0) //sizeCtl&lt;0表示其他线程已经在初始化了或者扩容了，挂起当前线程&#32;
+            Thread.yield(); // lost initialization race; just spin
+        else if (U.compareAndSwapInt(this, SIZECTL, sc, -1)) {//CAS操作SIZECTL为-1，表示初始化状态
+            try {
+                if ((tab = table) == null || tab.length == 0) {
+                    int n = (sc &gt; 0) ? sc : DEFAULT_CAPACITY;
+                    @SuppressWarnings("unchecked")
+                    Node&lt;K,V&gt;[] nt = (Node&lt;K,V&gt;[])new Node&lt;?,?&gt;[n];//初始化
+                    table = tab = nt;
+                    sc = n - (n &gt;&gt;&gt; 2);//记录下次扩容的大小
+                }
+            } finally {
+                sizeCtl = sc;
+            }
+            break;
+        }
+    }
+    return tab;
+}
+</code></pre>
+<p>如果相应位置的Node还未初始化，则通过CAS插入相应的数据</p>
+<pre><code>else if ((f = tabAt(tab, i = (n - 1) &amp; hash)) == null) {
+                if (casTabAt(tab, i, null,
+                             new Node&lt;K,V&gt;(hash, key, value, null)))
+                    break;                   // no lock when adding to empty bin
+            }
+/********************************/
+    static final &lt;K,V&gt; boolean casTabAt(Node&lt;K,V&gt;[] tab, int i,
+                                        Node&lt;K,V&gt; c, Node&lt;K,V&gt; v) {
+        return U.compareAndSwapObject(tab, ((long)i &lt;&lt; ASHIFT) + ABASE, c, v);
+    }
+</code></pre>
+<p>在第二步中没有hash冲突就直接调用Unsafe的方法CAS插入该元素，进入第三步如果容器正在扩容，则会调用helpTransfer()方法帮助扩容，现在我们跟进helpTransfer()方法看看。</p>
+<pre><code>/**
+ * Helps transfer if a resize is in progress.
+ * 帮助从旧的table的元素复制到新的table中
+ */
+final Node&lt;K,V&gt;[] helpTransfer(Node&lt;K,V&gt;[] tab, Node&lt;K,V&gt; f) {
+    Node&lt;K,V&gt;[] nextTab; int sc;
+    if (tab != null &amp;&amp; (f instanceof ForwardingNode) &amp;&amp;
+        (nextTab = ((ForwardingNode&lt;K,V&gt;)f).nextTable) != null) { //新的table nextTba已经存在前提下才能帮助扩容
+        int rs = resizeStamp(tab.length);
+        while (nextTab == nextTable &amp;&amp; table == tab &amp;&amp;
+               (sc = sizeCtl) &lt; 0) {
+            if ((sc &gt;&gt;&gt; RESIZE_STAMP_SHIFT) != rs || sc == rs + 1 ||
+                sc == rs + MAX_RESIZERS || transferIndex &lt;= 0)
+                break;
+            if (U.compareAndSwapInt(this, SIZECTL, sc, sc + 1)) {
+                transfer(tab, nextTab);//调用扩容方法
+                break;
+            }
+        }
+        return nextTab;
+    }
+    return table;
+}
+</code></pre>
+<p>其实helpTransfer（）方法的目的就是调用多个工作线程一起帮助进行扩容，这样的效率就会更高，而不是只有检查到要扩容的那个线程进行扩容操作，其他线程就要等待扩容操作完成才能工作。</p>
+<p>既然这里涉及到扩容的操作，我们也一起来看看扩容方法transfer()</p>
+<pre><code>private final void transfer(Node&lt;K,V&gt;[] tab, Node&lt;K,V&gt;[] nextTab) {
+        int n = tab.length, stride;
+        // 每核处理的量小于16，则强制赋值16
+        if ((stride = (NCPU &gt; 1) ? (n &gt;&gt;&gt; 3) / NCPU : n) &lt; MIN_TRANSFER_STRIDE)
+            stride = MIN_TRANSFER_STRIDE; // subdivide range
+        if (nextTab == null) {            // initiating
+            try {
+                @SuppressWarnings("unchecked")
+                Node&lt;K,V&gt;[] nt = (Node&lt;K,V&gt;[])new Node&lt;?,?&gt;[n &lt;&lt; 1];        //构建一个nextTable对象，其容量为原来容量的两倍
+                nextTab = nt;
+            } catch (Throwable ex) {      // try to cope with OOME
+                sizeCtl = Integer.MAX_VALUE;
+                return;
+            }
+            nextTable = nextTab;
+            transferIndex = n;
+        }
+        int nextn = nextTab.length;
+        // 连接点指针，用于标志位（fwd的hash值为-1，fwd.nextTable=nextTab）
+        ForwardingNode&lt;K,V&gt; fwd = new ForwardingNode&lt;K,V&gt;(nextTab);
+        // 当advance == true时，表明该节点已经处理过了
+        boolean advance = true;
+        boolean finishing = false; // to ensure sweep before committing nextTab
+        for (int i = 0, bound = 0;;) {
+            Node&lt;K,V&gt; f; int fh;
+            // 控制 --i ,遍历原hash表中的节点
+            while (advance) {
+                int nextIndex, nextBound;
+                if (--i &gt;= bound || finishing)
+                    advance = false;
+                else if ((nextIndex = transferIndex) &lt;= 0) {
+                    i = -1;
+                    advance = false;
+                }
+                // 用CAS计算得到的transferIndex
+                else if (U.compareAndSwapInt
+                        (this, TRANSFERINDEX, nextIndex,
+                                nextBound = (nextIndex &gt; stride ?
+                                        nextIndex - stride : 0))) {
+                    bound = nextBound;
+                    i = nextIndex - 1;
+                    advance = false;
+                }
+            }
+            if (i &lt; 0 || i &gt;= n || i + n &gt;= nextn) {
+                int sc;
+                // 已经完成所有节点复制了
+                if (finishing) {
+                    nextTable = null;
+                    table = nextTab;        // table 指向nextTable
+                    sizeCtl = (n &lt;&lt; 1) - (n &gt;&gt;&gt; 1);     // sizeCtl阈值为原来的1.5倍
+                    return;     // 跳出死循环，
+                }
+                // CAS 更扩容阈值，在这里面sizectl值减一，说明新加入一个线程参与到扩容操作
+                if (U.compareAndSwapInt(this, SIZECTL, sc = sizeCtl, sc - 1)) {
+                    if ((sc - 2) != resizeStamp(n) &lt;&lt; RESIZE_STAMP_SHIFT)
+                        return;
+                    finishing = advance = true;
+                    i = n; // recheck before commit
+                }
+            }
+            // 遍历的节点为null，则放入到ForwardingNode 指针节点
+            else if ((f = tabAt(tab, i)) == null)
+                advance = casTabAt(tab, i, null, fwd);
+            // f.hash == -1 表示遍历到了ForwardingNode节点，意味着该节点已经处理过了
+            // 这里是控制并发扩容的核心
+            else if ((fh = f.hash) == MOVED)
+                advance = true; // already processed
+            else {
+                // 节点加锁
+                synchronized (f) {
+                    // 节点复制工作
+                    if (tabAt(tab, i) == f) {
+                        Node&lt;K,V&gt; ln, hn;
+                        // fh &gt;= 0 ,表示为链表节点
+                        if (fh &gt;= 0) {
+                            // 构造两个链表  一个是原链表  另一个是原链表的反序排列
+                            int runBit = fh &amp; n;
+                            Node&lt;K,V&gt; lastRun = f;
+                            for (Node&lt;K,V&gt; p = f.next; p != null; p = p.next) {
+                                int b = p.hash &amp; n;
+                                if (b != runBit) {
+                                    runBit = b;
+                                    lastRun = p;
+                                }
+                            }
+                            if (runBit == 0) {
+                                ln = lastRun;
+                                hn = null;
+                            }
+                            else {
+                                hn = lastRun;
+                                ln = null;
+                            }
+                            for (Node&lt;K,V&gt; p = f; p != lastRun; p = p.next) {
+                                int ph = p.hash; K pk = p.key; V pv = p.val;
+                                if ((ph &amp; n) == 0)
+                                    ln = new Node&lt;K,V&gt;(ph, pk, pv, ln);
+                                else
+                                    hn = new Node&lt;K,V&gt;(ph, pk, pv, hn);
+                            }
+                            // 在nextTable i 位置处插上链表
+                            setTabAt(nextTab, i, ln);
+                            // 在nextTable i + n 位置处插上链表
+                            setTabAt(nextTab, i + n, hn);
+                            // 在table i 位置处插上ForwardingNode 表示该节点已经处理过了
+                            setTabAt(tab, i, fwd);
+                            // advance = true 可以执行--i动作，遍历节点
+                            advance = true;
+                        }
+                        // 如果是TreeBin，则按照红黑树进行处理，处理逻辑与上面一致
+                        else if (f instanceof TreeBin) {
+                            TreeBin&lt;K,V&gt; t = (TreeBin&lt;K,V&gt;)f;
+                            TreeNode&lt;K,V&gt; lo = null, loTail = null;
+                            TreeNode&lt;K,V&gt; hi = null, hiTail = null;
+                            int lc = 0, hc = 0;
+                            for (Node&lt;K,V&gt; e = t.first; e != null; e = e.next) {
+                                int h = e.hash;
+                                TreeNode&lt;K,V&gt; p = new TreeNode&lt;K,V&gt;
+                                        (h, e.key, e.val, null, null);
+                                if ((h &amp; n) == 0) {
+                                    if ((p.prev = loTail) == null)
+                                        lo = p;
+                                    else
+                                        loTail.next = p;
+                                    loTail = p;
+                                    ++lc;
+                                }
+                                else {
+                                    if ((p.prev = hiTail) == null)
+                                        hi = p;
+                                    else
+                                        hiTail.next = p;
+                                    hiTail = p;
+                                    ++hc;
+                                }
+                            }
+                            // 扩容后树节点个数若&lt;=6，将树转链表
+                            ln = (lc &lt;= UNTREEIFY_THRESHOLD) ? untreeify(lo) :
+                                    (hc != 0) ? new TreeBin&lt;K,V&gt;(lo) : t;
+                            hn = (hc &lt;= UNTREEIFY_THRESHOLD) ? untreeify(hi) :
+                                    (lc != 0) ? new TreeBin&lt;K,V&gt;(hi) : t;
+                            setTabAt(nextTab, i, ln);
+                            setTabAt(nextTab, i + n, hn);
+                            setTabAt(tab, i, fwd);
+                            advance = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+</code></pre>
+<p>扩容过程有点复杂，这里主要涉及到多线程并发扩容,ForwardingNode的作用就是支持扩容操作，将已处理的节点和空节点置为ForwardingNode，并发处理时多个线程经过ForwardingNode就表示已经遍历了，就往后遍历，下图是多线程合作扩容的过程：</p>
+<figure><a href="./images/02.png"><img src="./images/02.png" alt="多线程合作扩容过程示意图" width="516" height="408" loading="lazy" decoding="async"></a><figcaption>多线程合作扩容过程示意图</figcaption></figure>
+<pre><code>private final void treeifyBin(Node&lt;K,V&gt;[] tab, int index) {
+    Node&lt;K,V&gt; b; int n, sc;
+    if (tab != null) {
+        //如果整个table的数量小于64，就扩容至原来的一倍，不转红黑树了
+        //因为这个阈值扩容可以减少hash冲突，不必要去转红黑树
+        if ((n = tab.length) &lt; MIN_TREEIFY_CAPACITY)&#32;
+            tryPresize(n &lt;&lt; 1);
+        else if ((b = tabAt(tab, index)) != null &amp;&amp; b.hash &gt;= 0) {
+            synchronized (b) {
+                if (tabAt(tab, index) == b) {
+                    TreeNode&lt;K,V&gt; hd = null, tl = null;
+                    for (Node&lt;K,V&gt; e = b; e != null; e = e.next) {
+                        //封装成TreeNode
+                        TreeNode&lt;K,V&gt; p =
+                            new TreeNode&lt;K,V&gt;(e.hash, e.key, e.val,
+                                              null, null);
+                        if ((p.prev = tl) == null)
+                            hd = p;
+                        else
+                            tl.next = p;
+                        tl = p;
+                    }
+                    //通过TreeBin对象对TreeNode转换成红黑树
+                    setTabAt(tab, index, new TreeBin&lt;K,V&gt;(hd));
+                }
+            }
+        }
+    }
+}
+</code></pre>
+<p>到第六步表示已经数据加入成功了，现在调用addCount()方法计算ConcurrentHashMap的size，在原来的基础上加一，现在来看看addCount()方法</p>
+<pre><code>private final void addCount(long x, int check) {
+    CounterCell[] as; long b, s;
+    //更新baseCount，table的数量，counterCells表示元素个数的变化
+    if ((as = counterCells) != null ||
+        !U.compareAndSwapLong(this, BASECOUNT, b = baseCount, s = b + x)) {
+        CounterCell a; long v; int m;
+        boolean uncontended = true;
+        //如果多个线程都在执行，则CAS失败，执行fullAddCount，全部加入count
+        if (as == null || (m = as.length - 1) &lt; 0 ||&#32;
+            (a = as[ThreadLocalRandom.getProbe() &amp; m]) == null ||
+            !(uncontended =
+              U.compareAndSwapLong(a, CELLVALUE, v = a.value, v + x))) {
+            fullAddCount(x, uncontended);
+            return;
+        }
+        if (check &lt;= 1)
+            return;
+        s = sumCount();
+    }
+     //check&gt;=0表示需要进行扩容操作
+    if (check &gt;= 0) {
+        Node&lt;K,V&gt;[] tab, nt; int n, sc;
+        while (s &gt;= (long)(sc = sizeCtl) &amp;&amp; (tab = table) != null &amp;&amp;
+               (n = tab.length) &lt; MAXIMUM_CAPACITY) {
+            int rs = resizeStamp(n);
+            if (sc &lt; 0) {
+                if ((sc &gt;&gt;&gt; RESIZE_STAMP_SHIFT) != rs || sc == rs + 1 ||
+                    sc == rs + MAX_RESIZERS || (nt = nextTable) == null ||
+                    transferIndex &lt;= 0)
+                    break;
+                if (U.compareAndSwapInt(this, SIZECTL, sc, sc + 1))
+                    transfer(tab, nt);
+            }
+            //当前线程发起库哦哦让操作，nextTable=null
+            else if (U.compareAndSwapInt(this, SIZECTL, sc,
+                                         (rs &lt;&lt; RESIZE_STAMP_SHIFT) + 2))
+                transfer(tab, null);
+            s = sumCount();
+        }
+    }
+}
+</code></pre>
+<p>put的流程现在已经分析完了，你可以从中发现，他在并发处理中使用的是乐观锁，当有冲突的时候才进行并发处理，而且流程步骤很清晰，但是细节设计的很复杂，毕竟多线程的场景也复杂。</p>
+</section>
+
+<section>
+<h2 id="fn1a3">get方法</h2>
+<p>我们现在要回到开始的例子中，我们对个人信息进行了新增之后，我们要获取所新增的信息，使用String name = map.get(“name”)获取新增的name信息，现在我们依旧用debug的方式来分析下ConcurrentHashMap的获取方法get()</p>
+<pre><code>public V get(Object key) {
+    Node&lt;K,V&gt;[] tab; Node&lt;K,V&gt; e, p; int n, eh; K ek;
+    int h = spread(key.hashCode()); //计算hash,再散列
+    if ((tab = table) != null &amp;&amp; (n = tab.length) &gt; 0 &amp;&amp;
+        (e = tabAt(tab, (n - 1) &amp; h)) != null) {//读取首节点的Node元素
+        if ((eh = e.hash) == h) { //如果该节点就是首节点就返回
+            if ((ek = e.key) == key || (ek != null &amp;&amp; key.equals(ek)))
+                return e.val;
+        }
+        //hash值为负值表示正在扩容，这个时候查的是ForwardingNode的find方法来定位到nextTable来
+        //查找，查找到就返回
+        else if (eh &lt; 0)
+            return (p = e.find(h, key)) != null ? p.val : null;
+        while ((e = e.next) != null) {//既不是首节点也不是ForwardingNode，那就往下遍历
+            if (e.hash == h &amp;&amp;
+                ((ek = e.key) == key || (ek != null &amp;&amp; key.equals(ek))))
+                return e.val;
+        }
+    }
+    return null;
+}
+</code></pre>
+<p>ConcurrentHashMap的get操作的流程很简单，也很清晰，可以分为三个步骤来描述：</p>
+<ol><li>计算hash值，定位到该table索引位置，如果是首节点符合就返回</li><li>如果遇到扩容的时候，会调用标志正在扩容节点ForwardingNode的find方法，查找该节点，匹配就返回</li><li>以上都不符合的话，就往下遍历节点，匹配就返回，否则最后就返回null</li></ol>
+</section>
+
+<section>
+<h2 id="8r1hv">总结</h2>
+<ol><li>JDK1.8取消了segment数组，直接用table保存数据，锁的粒度更小，减少并发冲突的概率。</li><li>JDK1.8存储数据时采用了链表+红黑树的形式，纯链表的形式时间复杂度为O(n)，红黑树则为O（logn），性能提升很大。什么时候链表转红黑树？当key值相等的元素形成的链表中元素个数超过8个的时候。</li><li>JDK1.8的实现降低锁的粒度，JDK1.7版本锁的粒度是基于Segment的，包含多个HashEntry，而JDK1.8锁的粒度就是HashEntry（首节点）</li><li>JDK1.8版本的数据结构变得更加简单，使得操作也更加清晰流畅，因为已经使用synchronized来进行同步，所以不需要分段锁的概念，也就不需要Segment这种数据结构了，由于粒度的降低，实现的复杂度也增加了</li><li>JDK1.8使用红黑树来优化链表，基于长度很长的链表的遍历是一个很漫长的过程，而红黑树的遍历效率是很快的，代替一定阈值的链表，这样形成一个最佳拍档</li><li>JDK1.8为什么使用内置锁synchronized来代替重入锁ReentrantLock，我觉得有以下几点<br>6.1. 因为粒度降低了，在相对而言的低粒度加锁方式，synchronized并不比ReentrantLock差，在粗粒度加锁中ReentrantLock可能通过Condition来控制各个低粒度的边界，更加的灵活，而在低粒度中，Condition的优势就没有了<br>6.2. JVM的开发团队从来都没有放弃synchronized，而且基于JVM的synchronized优化空间更大，使用内嵌的关键字比使用API更加自然<br>6.3. 在大量的数据操作下，对于JVM的内存压力，基于API的ReentrantLock会开销更多的内存，虽然不是瓶颈，但是也是一个选择依据</li></ol>
+</section>
+
+<p class="source">原文来自<a href="https://cloud.tencent.cn/developer/article/1786848" rel="noopener noreferrer" target="_blank">腾讯云开发者社区 · 黑洞代码</a>。</p>
+</div>

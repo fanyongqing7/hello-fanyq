@@ -1,0 +1,535 @@
+<!--
+title: 【JVM虚拟机】垃圾回收GC：垃圾收集器：CMS：核心原理、回收流程、优缺点、废弃原因
+date: 2026-05-28
+summary: CMS 让标记和清除尽可能与应用线程并发执行，缩短老年代回收时的停顿。沿回收流程分析增量更新、浮动垃圾和内存碎片，再与 G1 的分区回收机制对照。
+tags: [JVM, CMS, 垃圾回收, G1, 技术导读]
+draft: false
+-->
+
+<div class="guide">
+<figure><a href="./images/01.webp"><img alt="CMS 垃圾收集器核心原理、回收过程和关键调优参数思维导图" height="1674" loading="lazy" src="./images/01.webp" width="1400"/></a></figure>
+<section>
+<h2 id="slide-0">JVM CMS垃圾收集器 系统性知识体系总结</h2>
+<h3 id="slide-1">一、CMS概述与定位</h3>
+<p><strong>Concurrent Mark Sweep（并发标记清除）</strong> 是HotSpot虚拟机在JDK 1.5时期推出的<strong>并发低延迟垃圾收集器</strong>，也是JVM历史上第一个真正意义上实现垃圾回收线程与用户线程并发执行的收集器。</p>
+<ul>
+<li><strong>设计目标</strong>：<strong>最短回收停顿时间</strong>（Stop-The-World, STW），优先满足响应速度要求</li>
+<li><strong>适用场景</strong>：互联网Web应用、B/S系统、桌面GUI应用等对用户体验敏感的系统</li>
+<li><strong>作用范围</strong>：<strong>老年代</strong>（需配合年轻代的Serial或ParNew收集器使用）</li>
+<li><strong>核心算法</strong>：<strong>标记-清除（Mark-Sweep）</strong> 算法（并发版本）</li>
+</ul>
+<h3 id="slide-2">二、CMS核心原理</h3>
+<h4 id="slide-3">2.1 并发执行的本质</h4>
+<p>CMS通过<strong>将耗时最长的标记和清除阶段与用户线程并发执行</strong>，大幅缩短单次STW时间。它使用多线程并行处理垃圾回收任务，充分利用多核CPU资源。</p>
+<h4 id="slide-4">2.2 三色标记法（并发标记的基础）</h4>
+<p>CMS使用三色标记法实现并发标记，将对象分为三类：</p>
+<ul>
+<li><strong>白色</strong>：未被垃圾收集器访问过（初始状态，最终会被回收）</li>
+<li><strong>灰色</strong>：已被访问过，但至少有一个引用未被扫描</li>
+<li><strong>黑色</strong>：已被访问过，且所有引用都已扫描完毕（存活对象）</li>
+</ul>
+<aside class="warn"><p><strong>并发标记的核心问题</strong>：用户线程在标记过程中修改引用关系，可能导致<strong>对象丢失</strong>（原本存活的对象被误标为白色）。</p></aside>
+<h4 id="slide-5">2.3 增量更新（Incremental Update）解决方案</h4>
+<p>CMS采用<strong>增量更新</strong>算法解决并发标记时的对象丢失问题：</p>
+<ul>
+<li>当一个<strong>黑色对象</strong>新增了对<strong>白色对象</strong>的引用时，将这个黑色对象重新标记为<strong>灰色</strong></li>
+<li>在最终重新标记阶段，会重新扫描所有灰色对象，确保所有存活对象都被正确标记</li>
+</ul>
+<p><strong>原理</strong>：破坏了"黑色对象不会引用白色对象"的对象丢失条件，保证了标记的准确性。</p>
+<h3 id="slide-6">三、CMS完整回收流程（7个阶段）</h3>
+<p>CMS的回收过程分为<strong>4个STW阶段</strong>和<strong>3个并发阶段</strong>，按执行顺序排列：</p>
+<h4 id="slide-7">阶段1：初始标记（Initial Mark）- STW</h4>
+<ul>
+<li><strong>耗时</strong>：极短（毫秒级）</li>
+<li><strong>任务</strong>：只标记<strong>GC Roots直接关联</strong>的对象</li>
+<li><strong>特点</strong>：单线程执行（JDK 1.6后改为多线程），停顿时间与堆大小无关，只与GC Roots数量有关</li>
+</ul>
+<h4 id="slide-8">阶段2：并发标记（Concurrent Mark）- 并发</h4>
+<ul>
+<li><strong>耗时</strong>：最长（与堆中存活对象数量成正比）</li>
+<li><strong>任务</strong>：从初始标记的对象出发，<strong>遍历整个对象图</strong>，标记所有存活对象</li>
+<li><strong>特点</strong>：与用户线程完全并发执行，不产生停顿；但标记结果可能不准确（用户线程修改了引用）</li>
+</ul>
+<h4 id="slide-9">阶段3：并发预清理（Concurrent Preclean）- 并发</h4>
+<ul>
+<li><strong>耗时</strong>：较短</li>
+<li><strong>任务</strong>：
+  <ol>
+<li>处理并发标记阶段产生的<strong>脏卡</strong>（Dirty Card）</li>
+<li>标记从年轻代晋升到老年代的对象</li>
+<li>提前处理部分引用变化，减轻后续重新标记阶段的负担</li>
+</ol> </li>
+<li><strong>特点</strong>：可通过参数控制执行时间，目的是缩短最终重新标记的STW时间</li>
+</ul>
+<h4 id="slide-10">阶段4：并发可中断预清理（Concurrent Abortable Preclean）- 并发</h4>
+<ul>
+<li><strong>耗时</strong>：可配置（默认最多5秒）</li>
+<li><strong>任务</strong>：与并发预清理类似，但可以被中断</li>
+<li><strong>特点</strong>：等待年轻代发生Minor GC，因为年轻代GC后老年代的引用会更稳定，能进一步减少重新标记的工作量</li>
+</ul>
+<h4 id="slide-11">阶段5：最终标记（Final Remark）- STW</h4>
+<ul>
+<li><strong>耗时</strong>：中等（比初始标记长，但远短于并发标记）</li>
+<li><strong>任务</strong>：
+  <ol>
+<li>修正并发标记阶段因用户线程修改引用导致的标记错误</li>
+<li>重新扫描所有GC Roots</li>
+<li>处理增量更新记录的引用变化</li>
+</ol> </li>
+<li><strong>特点</strong>：多线程并行执行，是CMS整个回收过程中<strong>第二长的停顿</strong></li>
+</ul>
+<h4 id="slide-12">阶段6：并发清除（Concurrent Sweep）- 并发</h4>
+<ul>
+<li><strong>耗时</strong>：较长（与垃圾数量成正比）</li>
+<li><strong>任务</strong>：清除所有被标记为垃圾的对象，释放内存空间</li>
+<li><strong>特点</strong>：与用户线程并发执行；不移动存活对象，直接回收垃圾内存</li>
+</ul>
+<h4 id="slide-13">阶段7：并发重置（Concurrent Reset）- 并发</h4>
+<ul>
+<li><strong>耗时</strong>：极短</li>
+<li><strong>任务</strong>：重置CMS收集器的内部数据结构，为下一次垃圾回收做准备</li>
+<li><strong>特点</strong>：与用户线程并发执行，不影响应用性能</li>
+</ul>
+<h3 id="slide-14">四、CMS核心优缺点分析</h3>
+<h4 id="slide-15">4.1 显著优点</h4>
+<ol>
+<li><strong>低延迟</strong>：将90%以上的工作放在并发阶段执行，STW时间极短（通常在几十毫秒以内）</li>
+<li><strong>高并发</strong>：充分利用多核CPU资源，垃圾回收与应用程序同时运行</li>
+<li><strong>响应迅速</strong>：特别适合对用户体验要求高的交互式应用</li>
+<li><strong>成熟稳定</strong>：经过多年生产环境验证，调优经验丰富</li>
+</ol>
+<h4 id="slide-16">4.2 致命缺点</h4>
+<ol>
+<li><p><strong>CPU资源消耗大</strong></p>
+<ul>
+<li>并发阶段会占用大量CPU线程（默认占用CPU核心数的1/4）</li>
+<li>在CPU核心数较少的服务器上（如2核），会严重影响应用程序的吞吐量</li>
+<li>当CPU负载较高时，并发回收的效率会急剧下降</li>
+</ul> </li>
+<li><p><strong>内存碎片问题</strong></p>
+<ul>
+<li>基于标记-清除算法，回收后会产生大量不连续的内存碎片</li>
+<li>碎片过多会导致大对象无法分配，提前触发Full GC</li>
+<li>虽然提供了<code>-XX:+UseCMSCompactAtFullCollection</code>参数进行压缩，但压缩阶段会产生长时间STW</li>
+</ul> </li>
+<li><p><strong>并发模式失败（Concurrent Mode Failure）</strong></p>
+<ul>
+<li>并发清除阶段，用户线程仍在运行，会产生新的垃圾（称为"浮动垃圾"）</li>
+<li>如果老年代剩余空间不足以容纳浮动垃圾，会触发<strong>并发模式失败</strong></li>
+<li>此时CMS会退化为<strong>Serial Old收集器</strong>，进行单线程Full GC，产生<strong>极长的STW停顿</strong>（可能长达数秒甚至数十秒）</li>
+</ul> </li>
+<li><p><strong>无法处理浮动垃圾</strong></p>
+<ul>
+<li>并发标记和清除阶段产生的新垃圾，只能等到下一次GC才能回收</li>
+<li>因此CMS需要预留一部分内存空间给浮动垃圾使用（默认老年代使用率达到68%时触发GC）</li>
+<li>预留空间过小会导致并发模式失败，过大则会浪费内存</li>
+</ul> </li>
+</ol>
+<h3 id="slide-17">五、CMS被废弃的根本原因</h3>
+<aside class="note"><p>CMS在JDK 9中被标记为<strong>废弃（Deprecated）</strong>，在JDK 14中被<strong>完全移除</strong>，主要原因如下：</p></aside>
+<h4 id="slide-18">5.1 设计缺陷无法根本解决</h4>
+<ol>
+<li><strong>内存碎片问题</strong>：这是标记-清除算法的固有缺陷，无论如何调优都无法彻底解决</li>
+<li><strong>并发模式失败风险</strong>：始终存在退化为Serial Old的可能，这是生产环境的重大隐患</li>
+<li><strong>CPU资源占用</strong>：在低配置服务器上表现极差，无法适应现代多核CPU的发展趋势</li>
+</ol>
+<h4 id="slide-19">5.2 G1收集器的全面超越</h4>
+<p>G1（Garbage-First）收集器在JDK 7中正式推出，在JDK 9中成为默认收集器，全面取代了CMS：</p>
+<ul>
+<li><strong>统一收集年轻代和老年代</strong>：不需要配合其他收集器使用，简化了JVM配置</li>
+<li><strong>基于Region的内存布局</strong>：将堆划分为多个大小相等的Region，解决了内存碎片问题</li>
+<li><strong>可预测的停顿时间模型</strong>：用户可以指定最大停顿时间，G1会尽量满足</li>
+<li><strong>并行与并发结合</strong>：既利用多核CPU，又保持低延迟</li>
+<li><strong>整体标记-整理，局部复制</strong>：兼顾了吞吐量和内存利用率</li>
+</ul>
+<h4 id="slide-20">5.3 维护成本过高</h4>
+<ul>
+<li>CMS的代码非常复杂，维护难度大</li>
+<li>随着JVM的发展，CMS与其他新特性（如ZGC、Shenandoah）的兼容性越来越差</li>
+<li>Oracle将开发资源集中在更先进的G1、ZGC和Shenandoah收集器上</li>
+</ul>
+<h3 id="slide-21">六、补充知识：CMS关键参数调优</h3>
+<table>
+<thead>
+<tr>
+<th>参数</th>
+<th>作用</th>
+<th>默认值</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>-XX:+UseConcMarkSweepGC</code></td>
+<td>启用CMS收集器</td>
+<td>JDK 8及之前非服务器模式默认</td>
+</tr>
+<tr>
+<td><code>-XX:ParallelGCThreads</code></td>
+<td>并行阶段的线程数</td>
+<td>CPU核心数</td>
+</tr>
+<tr>
+<td><code>-XX:ConcGCThreads</code></td>
+<td>并发阶段的线程数</td>
+<td>ParallelGCThreads/4</td>
+</tr>
+<tr>
+<td><code>-XX:CMSInitiatingOccupancyFraction</code></td>
+<td>老年代使用率达到多少时触发GC</td>
+<td>68%</td>
+</tr>
+<tr>
+<td><code>-XX:+UseCMSCompactAtFullCollection</code></td>
+<td>Full GC时进行内存压缩</td>
+<td>JDK 8默认开启</td>
+</tr>
+<tr>
+<td><code>-XX:CMSFullGCsBeforeCompaction</code></td>
+<td>多少次Full GC后进行一次压缩</td>
+<td>0（每次都压缩）</td>
+</tr>
+<tr>
+<td><code>-XX:+CMSParallelRemarkEnabled</code></td>
+<td>启用并行最终标记</td>
+<td>默认开启</td>
+</tr>
+</tbody>
+</table>
+<h3 id="slide-22">七、总结</h3>
+<p>CMS是JVM垃圾回收技术发展史上的<strong>里程碑式产品</strong>，它首次实现了并发垃圾回收，解决了传统收集器停顿时间过长的问题，为互联网应用的发展做出了巨大贡献。</p>
+<p>然而，由于其基于标记-清除算法的固有缺陷，以及G1等新一代收集器的出现，CMS最终被淘汰。但CMS的设计思想（并发标记、增量更新等）对后续收集器的发展产生了深远影响，是学习JVM垃圾回收机制不可或缺的重要内容。</p>
+</section>
+<section>
+<h2 id="slide-23">CMS垃圾收集器 面试问答卡片（可直接背诵）</h2>
+<h3 id="slide-24">一、基础概念类</h3>
+<h4 id="slide-25">Q1：什么是CMS垃圾收集器？它的设计目标和适用场景是什么？</h4>
+<p><strong>A</strong>：</p>
+<ul>
+<li>CMS全称<strong>Concurrent Mark Sweep（并发标记清除）</strong>，是HotSpot在JDK1.5推出的<strong>第一个真正意义上的并发低延迟收集器</strong></li>
+<li>设计目标：<strong>最短STW停顿时间</strong>，优先保证响应速度</li>
+<li>适用场景：互联网Web应用、B/S系统、桌面GUI等对用户体验敏感的系统</li>
+<li>作用范围：<strong>仅老年代</strong>，必须配合年轻代的Serial或ParNew收集器使用</li>
+<li>核心算法：<strong>并发版本的标记-清除算法</strong></li>
+</ul>
+<h4 id="slide-26">Q2：CMS和传统收集器（如Serial Old）最本质的区别是什么？</h4>
+<p><strong>A</strong>：<br/>传统收集器（Serial Old、Parallel Old）在垃圾回收时<strong>全程STW</strong>，停顿时间与堆大小成正比；而CMS将<strong>90%以上的耗时工作（标记、清除）与用户线程并发执行</strong>，仅在几个关键阶段短暂停顿，大幅降低了单次停顿时间。</p>
+<h3 id="slide-27">二、核心原理类</h3>
+<h4 id="slide-28">Q3：CMS使用什么算法实现并发标记？它将对象分为哪几类？</h4>
+<p><strong>A</strong>：<br/>CMS使用<strong>三色标记法</strong>实现并发标记，将对象分为三类：</p>
+<ol>
+<li><strong>白色</strong>：未被收集器访问过（初始状态，最终会被回收）</li>
+<li><strong>灰色</strong>：已被访问过，但至少有一个引用未扫描完成</li>
+<li><strong>黑色</strong>：已被访问过，且所有引用都已扫描完毕（存活对象）</li>
+</ol>
+<h4 id="slide-29">Q4：并发标记阶段会产生什么核心问题？CMS是如何解决的？</h4>
+<p><strong>A</strong>：</p>
+<ul>
+<li>核心问题：<strong>对象丢失</strong>（用户线程在标记过程中修改引用关系，导致原本存活的对象被误标为白色）</li>
+<li>解决方案：<strong>增量更新（Incremental Update）算法</strong>
+<ul>
+<li>当一个<strong>黑色对象</strong>新增了对<strong>白色对象</strong>的引用时，将该黑色对象重新标记为<strong>灰色</strong></li>
+<li>在最终重新标记阶段，重新扫描所有灰色对象，确保所有存活对象都被正确标记</li>
+</ul> </li>
+<li>原理：破坏了"黑色对象不会引用白色对象"的对象丢失必要条件</li>
+</ul>
+<h3 id="slide-30">三、回收流程类</h3>
+<h4 id="slide-31">Q5：CMS完整的回收流程分为哪7个阶段？哪些是STW阶段？</h4>
+<p><strong>A</strong>：<br/>CMS回收流程按顺序分为7个阶段，其中<strong>4个STW阶段</strong>，<strong>3个并发阶段</strong>：</p>
+<ol>
+<li>✅ <strong>初始标记</strong>（STW，极短）</li>
+<li>⚡ 并发标记（并发，最长）</li>
+<li>⚡ 并发预清理（并发，较短）</li>
+<li>⚡ 并发可中断预清理（并发，可配置）</li>
+<li>✅ <strong>最终标记</strong>（STW，中等）</li>
+<li>⚡ 并发清除（并发，较长）</li>
+<li>⚡ 并发重置（并发，极短）</li>
+</ol>
+<h4 id="slide-32">Q6：请简述CMS每个核心阶段的主要任务和特点</h4>
+<p><strong>A</strong>：</p>
+<ol>
+<li><strong>初始标记</strong>：只标记<strong>GC Roots直接关联</strong>的对象；多线程执行，停顿时间与堆大小无关，只与GC Roots数量有关</li>
+<li><strong>并发标记</strong>：从初始标记对象出发遍历整个对象图；与用户线程完全并发，标记结果可能不准确</li>
+<li><strong>并发预清理</strong>：处理并发标记产生的脏卡，标记从年轻代晋升的对象；目的是减轻最终标记的负担</li>
+<li><strong>并发可中断预清理</strong>：与预清理类似，但可中断；等待年轻代Minor GC以进一步减少重新标记工作量</li>
+<li><strong>最终标记</strong>：修正并发标记阶段的标记错误，重新扫描GC Roots和增量更新记录；是CMS第二长的停顿</li>
+<li><strong>并发清除</strong>：清除所有标记为垃圾的对象；不移动存活对象，直接回收内存</li>
+<li><strong>并发重置</strong>：重置内部数据结构，为下一次GC做准备</li>
+</ol>
+<h3 id="slide-33">四、优缺点类</h3>
+<h4 id="slide-34">Q7：CMS有哪些显著的优点？</h4>
+<p><strong>A</strong>：</p>
+<ol>
+<li><strong>低延迟</strong>：绝大多数工作并发执行，STW时间通常控制在几十毫秒以内</li>
+<li><strong>高并发</strong>：充分利用多核CPU资源，垃圾回收与应用同时运行</li>
+<li><strong>响应迅速</strong>：特别适合交互式应用，提升用户体验</li>
+<li><strong>成熟稳定</strong>：经过多年生产环境验证，调优经验丰富</li>
+</ol>
+<h4 id="slide-35">Q8：CMS有哪些致命的缺点？（高频考点）</h4>
+<p><strong>A</strong>：</p>
+<ol>
+<li><strong>CPU资源消耗大</strong>：并发阶段默认占用1/4的CPU核心数，低配置服务器上会严重影响吞吐量</li>
+<li><strong>内存碎片问题</strong>：基于标记-清除算法，回收后产生大量不连续碎片，导致大对象无法分配，提前触发Full GC</li>
+<li><strong>并发模式失败风险</strong>：并发清除阶段产生的浮动垃圾如果超出预留内存，CMS会退化为<strong>Serial Old单线程收集器</strong>，产生极长STW停顿（数秒甚至数十秒）</li>
+<li><strong>无法处理浮动垃圾</strong>：并发阶段产生的新垃圾只能等到下一次GC回收，因此需要预留部分内存，造成浪费</li>
+</ol>
+<h4 id="slide-36">Q9：什么是CMS的"并发模式失败"？它会导致什么后果？</h4>
+<p><strong>A</strong>：</p>
+<ul>
+<li>定义：在并发清除阶段，用户线程仍在运行并产生新的垃圾（浮动垃圾），如果老年代剩余空间不足以容纳这些浮动垃圾，就会触发并发模式失败</li>
+<li>后果：CMS会立即停止所有并发回收线程，退化为<strong>Serial Old单线程收集器</strong>，对整个老年代进行Full GC，此时会产生<strong>极长的STW停顿</strong>，是生产环境的重大隐患</li>
+</ul>
+<h3 id="slide-37">五、废弃原因类</h3>
+<h4 id="slide-38">Q10：CMS为什么会被废弃？它在哪个JDK版本被标记为废弃，哪个版本被完全移除？</h4>
+<p><strong>A</strong>：</p>
+<ul>
+<li>版本：JDK 9中被标记为<strong>Deprecated（废弃）</strong>，JDK 14中被<strong>完全移除</strong></li>
+<li>根本原因：
+  <ol>
+<li><strong>固有设计缺陷无法解决</strong>：标记-清除算法导致的内存碎片、并发模式失败风险、CPU占用高等问题无法从根本上解决</li>
+<li><strong>G1收集器的全面超越</strong>：G1统一收集年轻代和老年代，基于Region布局解决了碎片问题，支持可预测的停顿时间模型，兼顾吞吐量和延迟</li>
+<li><strong>维护成本过高</strong>：CMS代码复杂，与JVM新特性兼容性差，Oracle将开发资源转向G1、ZGC和Shenandoah等新一代收集器</li>
+</ol> </li>
+</ul>
+<h3 id="slide-39">六、调优参数类</h3>
+<h4 id="slide-40">Q11：列举5个CMS最常用的调优参数及其作用</h4>
+<p><strong>A</strong>：</p>
+<ol>
+<li><code>-XX:+UseConcMarkSweepGC</code>：启用CMS收集器</li>
+<li><code>-XX:CMSInitiatingOccupancyFraction=75</code>：老年代使用率达到75%时触发CMS GC（默认68%）</li>
+<li><code>-XX:+UseCMSCompactAtFullCollection</code>：Full GC时进行内存压缩（JDK8默认开启）</li>
+<li><code>-XX:CMSFullGCsBeforeCompaction=5</code>：每5次Full GC后进行一次压缩（默认0，每次都压缩）</li>
+<li><code>-XX:ConcGCThreads=4</code>：设置并发阶段的GC线程数（默认是ParallelGCThreads/4）</li>
+</ol>
+</section>
+<section>
+<h2 id="slide-41">CMS vs G1 垃圾收集器 对比面试问答卡片（高频考点）</h2>
+<h3 id="slide-42">一、基础定位与核心差异类</h3>
+<h4 id="slide-43">Q1：CMS和G1最根本的区别是什么？</h4>
+<p><strong>A</strong>：</p>
+<ul>
+<li><strong>内存布局不同</strong>：CMS采用<strong>传统分代式内存布局</strong>（年轻代+老年代连续空间）；G1采用<strong>Region化内存布局</strong>，将整个堆划分为多个大小相等的独立Region（1MB~32MB），每个Region可动态扮演Eden、Survivor或老年代</li>
+<li><strong>设计目标不同</strong>：CMS唯一目标是<strong>最短停顿时间</strong>，牺牲了部分吞吐量；G1目标是<strong>在可预测的停顿时间内实现高吞吐量</strong>，兼顾两者</li>
+<li><strong>作用范围不同</strong>：CMS<strong>仅收集老年代</strong>，必须配合年轻代的ParNew/Serial收集器；G1<strong>同时收集年轻代和老年代</strong>，是全堆收集器</li>
+</ul>
+<h4 id="slide-44">Q2：CMS和G1分别在哪个JDK版本成为默认收集器？</h4>
+<p><strong>A</strong>：</p>
+<ul>
+<li>CMS：从未成为过默认收集器，JDK 8及之前服务器模式默认是Parallel Scavenge+Parallel Old</li>
+<li>G1：<strong>JDK 9及以后</strong>的默认垃圾收集器，同时CMS在JDK 9被标记为废弃，JDK 14被完全移除</li>
+</ul>
+<h3 id="slide-45">二、核心原理对比类</h3>
+<h4 id="slide-46">Q3：CMS和G1使用的核心垃圾回收算法有什么不同？</h4>
+<p><strong>A</strong>：</p>
+<ul>
+<li><strong>CMS</strong>：基于<strong>标记-清除（Mark-Sweep）</strong> 算法
+  <ul>
+<li>优点：并发执行，停顿时间短</li>
+<li>缺点：产生大量内存碎片</li>
+</ul> </li>
+<li><strong>G1</strong>：采用<strong>"整体标记-整理，局部复制"</strong> 的混合算法
+  <ul>
+<li>全局看：基于标记-整理算法，不会产生内存碎片</li>
+<li>局部看：回收Region时采用复制算法，将存活对象复制到其他空Region</li>
+<li>优点：彻底解决了内存碎片问题，大对象分配更顺畅</li>
+</ul> </li>
+</ul>
+<h4 id="slide-47">Q4：CMS和G1解决并发标记对象丢失问题的方案有什么不同？</h4>
+<p><strong>A</strong>：</p>
+<ul>
+<li><strong>CMS</strong>：采用<strong>增量更新（Incremental Update）</strong> 算法
+  <ul>
+<li>关注<strong>引用的新增</strong>：当黑色对象新增对白色对象的引用时，将黑色对象重新标记为灰色</li>
+<li>最终标记阶段：重新扫描所有灰色对象</li>
+</ul> </li>
+<li><strong>G1</strong>：采用<strong>原始快照（Snapshot At The Beginning, SATB）</strong> 算法
+  <ul>
+<li>关注<strong>引用的删除</strong>：当某个对象的引用被删除时，记录下这个引用的原始快照</li>
+<li>最终标记阶段：扫描这些快照，确保被删除引用指向的对象不会被误回收</li>
+</ul> </li>
+<li><strong>性能差异</strong>：SATB比增量更新效率更高，因为它不需要在重新标记阶段重新扫描整个对象图</li>
+</ul>
+<h3 id="slide-48">三、回收流程对比类</h3>
+<h4 id="slide-49">Q5：CMS和G1的回收流程有什么本质区别？</h4>
+<p><strong>A</strong>：</p>
+<table>
+<thead>
+<tr>
+<th>维度</th>
+<th>CMS</th>
+<th>G1</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>回收类型</td>
+<td>只有<strong>老年代CMS GC</strong>和<strong>Full GC</strong></td>
+<td>三种回收类型：<br/>1. Young GC（只回收年轻代Region）<br/>2. Mixed GC（回收年轻代+部分老年代Region）<br/>3. Full GC（全堆回收，应尽量避免）</td>
+</tr>
+<tr>
+<td>核心流程</td>
+<td>7个阶段（4个STW+3个并发）</td>
+<td>4个核心阶段（2个STW+2个并发）：<br/>1. 初始标记（STW）<br/>2. 并发标记（并发）<br/>3. 最终标记（STW）<br/>4. 筛选回收（STW+并发）</td>
+</tr>
+<tr>
+<td>回收策略</td>
+<td>每次回收整个老年代</td>
+<td>采用<strong>增量回收</strong>策略，每次只回收一部分Region<br/>根据用户指定的最大停顿时间，选择回收价值最高的Region（垃圾最多的Region）</td>
+</tr>
+</tbody>
+</table>
+<h4 id="slide-50">Q6：什么是G1的Mixed GC？它和CMS的老年代GC有什么不同？</h4>
+<p><strong>A</strong>：</p>
+<ul>
+<li><strong>Mixed GC定义</strong>：G1特有的回收模式，当老年代占用率达到阈值（默认45%）时触发，同时回收<strong>所有年轻代Region</strong>和<strong>部分老年代Region</strong></li>
+<li><strong>与CMS老年代GC的区别</strong>：
+  <ol>
+<li>CMS每次回收<strong>整个老年代</strong>，停顿时间不可控；G1每次只回收<strong>部分老年代Region</strong>，停顿时间可预测</li>
+<li>CMS回收后产生内存碎片；G1回收时采用复制算法，不会产生碎片</li>
+<li>CMS只能在老年代满了之后触发；G1可以根据停顿时间目标灵活调整回收的Region数量</li>
+</ol> </li>
+</ul>
+<h3 id="slide-51">四、性能与问题对比类</h3>
+<h4 id="slide-52">Q7：CMS和G1在停顿时间方面有什么差异？</h4>
+<p><strong>A</strong>：</p>
+<ul>
+<li><strong>CMS</strong>：停顿时间<strong>不可预测</strong>
+<ul>
+<li>正常情况下停顿时间很短（几十毫秒）</li>
+<li>但一旦发生<strong>并发模式失败</strong>，会退化为Serial Old单线程Full GC，停顿时间可能长达数秒甚至数十秒</li>
+</ul> </li>
+<li><strong>G1</strong>：停顿时间<strong>可预测</strong>
+<ul>
+<li>用户可以通过<code>-XX:MaxGCPauseMillis</code>参数指定最大停顿时间（默认200ms）</li>
+<li>G1会根据历史回收数据，计算每个Region的回收耗时，选择合适数量的Region进行回收，尽量满足停顿时间目标</li>
+<li>即使发生Full GC，JDK 10及以后的G1也支持<strong>并行Full GC</strong>，停顿时间比CMS的Serial Old短得多</li>
+</ul> </li>
+</ul>
+<h4 id="slide-53">Q8：CMS的"并发模式失败"和G1的"疏散失败"有什么区别？</h4>
+<p><strong>A</strong>：</p>
+<ul>
+<li><strong>CMS并发模式失败</strong>：
+  <ul>
+<li>原因：并发清除阶段产生的浮动垃圾超出了老年代预留空间</li>
+<li>后果：退化为<strong>Serial Old单线程收集器</strong>，全堆Full GC，极长STW</li>
+</ul> </li>
+<li><strong>G1疏散失败（Evacuation Failure）</strong>：
+  <ul>
+<li>原因：回收Region时，没有足够的空Region来存放存活对象</li>
+<li>后果：触发<strong>Full GC</strong>，JDK 10前是单线程，JDK 10及以后是多线程并行</li>
+<li>比CMS的并发模式失败后果轻得多，且更容易通过调优避免</li>
+</ul> </li>
+</ul>
+<h4 id="slide-54">Q9：CMS和G1在处理大对象方面有什么不同？</h4>
+<p><strong>A</strong>：</p>
+<ul>
+<li><strong>CMS</strong>：大对象直接分配在老年代
+  <ul>
+<li>问题：容易触发提前Full GC，且内存碎片会导致大对象分配失败</li>
+</ul> </li>
+<li><strong>G1</strong>：专门设计了<strong>Humongous Region（大对象区）</strong>
+<ul>
+<li>大小超过Region一半的对象被视为大对象，直接分配在连续的Humongous Region中</li>
+<li>优点：大对象不会进入年轻代，避免了频繁复制；回收时可以单独回收Humongous Region，效率更高</li>
+</ul> </li>
+</ul>
+<h3 id="slide-55">五、适用场景与调优对比类</h3>
+<h4 id="slide-56">Q10：CMS和G1分别适用于什么场景？</h4>
+<p><strong>A</strong>：</p>
+<ul>
+<li><strong>CMS适用场景</strong>（已不推荐新项目使用）：
+  <ul>
+<li>JDK 8及以下版本</li>
+<li>堆内存较小（&lt;8GB）</li>
+<li>对响应时间要求极高，能接受偶尔的长时间停顿</li>
+<li>CPU资源充足（4核及以上）</li>
+</ul> </li>
+<li><strong>G1适用场景</strong>（推荐所有新项目使用）：
+  <ul>
+<li>JDK 9及以上版本</li>
+<li>堆内存较大（8GB~64GB）</li>
+<li>需要兼顾吞吐量和响应时间</li>
+<li>希望有可预测的停顿时间</li>
+<li>大对象较多的应用</li>
+</ul> </li>
+</ul>
+<h4 id="slide-57">Q11：CMS和G1最核心的调优参数分别是什么？</h4>
+<p><strong>A</strong>：</p>
+<ul>
+<li><strong>CMS核心调优参数</strong>：
+  <ol>
+<li><code>-XX:CMSInitiatingOccupancyFraction</code>：老年代触发GC的阈值</li>
+<li><code>-XX:+UseCMSCompactAtFullCollection</code>：Full GC时进行内存压缩</li>
+<li><code>-XX:ConcGCThreads</code>：并发GC线程数</li>
+</ol> </li>
+<li><strong>G1核心调优参数</strong>：
+  <ol>
+<li><code>-XX:MaxGCPauseMillis</code>：最大停顿时间目标（最重要）</li>
+<li><code>-XX:G1HeapRegionSize</code>：设置每个Region的大小（1MB~32MB，必须是2的幂）</li>
+<li><code>-XX:InitiatingHeapOccupancyPercent</code>：触发并发标记的堆占用阈值（默认45%）</li>
+</ol> </li>
+</ul>
+<h3 id="slide-58">六、总结对比表（面试速记）</h3>
+<table>
+<thead>
+<tr>
+<th>对比维度</th>
+<th>CMS</th>
+<th>G1</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>内存布局</td>
+<td>传统分代（连续空间）</td>
+<td>Region化（独立小块）</td>
+</tr>
+<tr>
+<td>作用范围</td>
+<td>仅老年代</td>
+<td>全堆（年轻代+老年代）</td>
+</tr>
+<tr>
+<td>核心算法</td>
+<td>标记-清除</td>
+<td>标记-整理+复制</td>
+</tr>
+<tr>
+<td>并发标记方案</td>
+<td>增量更新</td>
+<td>原始快照（SATB）</td>
+</tr>
+<tr>
+<td>停顿时间</td>
+<td>不可预测，有长停顿风险</td>
+<td>可预测，用户可指定</td>
+</tr>
+<tr>
+<td>内存碎片</td>
+<td>严重</td>
+<td>无</td>
+</tr>
+<tr>
+<td>大对象处理</td>
+<td>直接分配到老年代</td>
+<td>Humongous Region专门处理</td>
+</tr>
+<tr>
+<td>最坏情况</td>
+<td>退化为Serial Old单线程Full GC</td>
+<td>并行Full GC（JDK10+）</td>
+</tr>
+<tr>
+<td>适用堆大小</td>
+<td>&lt;8GB</td>
+<td>8GB~64GB</td>
+</tr>
+<tr>
+<td>推荐程度</td>
+<td>已废弃，不推荐新项目</td>
+<td>推荐所有新项目</td>
+</tr>
+</tbody>
+</table>
+</section>
+<p class="source">原文来自阿里云开发者社区 · 来一杯热Java，<a href="https://developer.aliyun.com/article/1737621" rel="noopener noreferrer">【JVM虚拟机】垃圾回收GC：垃圾收集器：CMS：核心原理、回收流程、优缺点、废弃原因（附《思维导图》+《面试高频考点清单》）</a>。</p>
+</div>
