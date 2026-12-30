@@ -20,7 +20,7 @@ topic: mysql
 
 <p><strong>追问：</strong>既然 1 最安全，为什么还有团队用 0 或 2？</p>
 
-<p><strong>追问解答：</strong>减少提交路径上的同步等待可能提高吞吐。要结合允许丢失的数据量、设备是否兑现刷盘承诺、<code>sync_binlog</code> 和故障切换方式评估。优先测量<a href="./mysql-08-logs.html#durability">组提交与双 1 配置</a>下的吞吐和延迟。</p>
+<p><strong>追问解答：</strong>减少提交路径上的同步等待可能提高吞吐。要结合允许丢失的数据量、设备是否兑现刷盘承诺、<code>sync_binlog</code> 和故障切换方式评估。优先测量组提交与双 1 配置下的吞吐和延迟。</p>
 
 <h2 id="q-683">redo log 为什么用&quot;日志文件组&quot;？write pos 和 checkpoint 是什么？</h2>
 
@@ -48,7 +48,7 @@ topic: mysql
 
 <h2 id="q-686">为什么需要两阶段提交？redo log 的 prepare/commit 是如何保证一致性的？</h2>
 
-<p><strong>解答：</strong>以启用 binlog、双 1 配置且设备可靠的普通 InnoDB 事务为例。若引擎单独确认提交，binlog 却没写完整就断电，本地结果可能与副本可重放的历史不同。内部两阶段提交先让 InnoDB 进入可恢复的 <strong>prepare</strong> 状态，Server 写入并同步完整事务事件后，引擎再完成 <strong>commit</strong>。崩溃恢复时，尚在准备状态的内部事务若能在有效 binlog 中找到匹配 XID，就补做提交，否则回滚。参见<a href="./mysql-08-logs.html#recovery">四种断电时机推演</a>。</p>
+<p><strong>解答：</strong>以启用 binlog、双 1 配置且设备可靠的普通 InnoDB 事务为例。若引擎单独确认提交，binlog 却没写完整就断电，本地结果可能与副本可重放的历史不同。内部两阶段提交先让 InnoDB 进入可恢复的 <strong>prepare</strong> 状态，Server 写入并同步完整事务事件后，引擎再完成 <strong>commit</strong>。崩溃恢复时，尚在准备状态的内部事务若能在有效 binlog 中找到匹配 XID，就补做提交，否则回滚。</p>
 
 <p><strong>追问：</strong>两阶段提交是阻塞的吗，会不会影响提交延迟？</p>
 

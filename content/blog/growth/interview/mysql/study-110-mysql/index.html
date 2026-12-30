@@ -32,7 +32,7 @@ topic: mysql
 
 <h2 id="q-701">possible_keys、key、key_len、rows 该怎么看？</h2>
 
-<p><strong>解答：</strong><code>possible_keys</code> 列出用于查找行的候选索引，<code>key</code> 表示计划选择的索引。为覆盖查询而扫描的索引可能不在候选查找列表中。<code>key_len</code> 是计划使用的键长度，以字节计，受列类型、字符集、变长编码和可空性影响。它有助于推断用到哪些键列，不能单凭长短评估效率。<code>rows</code> 是预计检查的行数，嵌套循环还要考虑内层被调用多少次。统计采样、数据倾斜与列间相关性都可能造成估算偏差。参见<a href="./mysql-09-optimization.html#analyze">实际行数与 loops 的算例</a>。</p>
+<p><strong>解答：</strong><code>possible_keys</code> 列出用于查找行的候选索引，<code>key</code> 表示计划选择的索引。为覆盖查询而扫描的索引可能不在候选查找列表中。<code>key_len</code> 是计划使用的键长度，以字节计，受列类型、字符集、变长编码和可空性影响。它有助于推断用到哪些键列，不能单凭长短评估效率。<code>rows</code> 是预计检查的行数，嵌套循环还要考虑内层被调用多少次。统计采样、数据倾斜与列间相关性都可能造成估算偏差。</p>
 
 <p><strong>追问：</strong>发现 rows 估算严重失真时怎么处理？</p>
 

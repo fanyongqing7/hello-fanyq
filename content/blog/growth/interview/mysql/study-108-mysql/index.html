@@ -32,7 +32,7 @@ topic: mysql
 
 <h2 id="q-691">ReadView 里有哪些字段？可见性判断算法是怎样的？</h2>
 
-<p><strong>解答：</strong><code>m_creator_trx_id</code> 标识视图创建者。<code>m_ids</code> 保存视图建立时其他活跃读写事务的 ID。<code>m_low_limit_id</code> 是当时尚未分配的事务 ID 起点，<code>m_up_limit_id</code> 取活跃集合最小值，集合为空时等于前者。先判断是否为<strong>本事务自己的写入，自己的版本可见</strong>。其他版本的 <code>DB_TRX_ID</code> 小于 <code>m_up_limit_id</code> 则可见，大于等于 <code>m_low_limit_id</code> 则不可见。中间区间内，只要不在活跃集合中就可见。不可见时沿 <code>DB_ROLL_PTR</code> 回溯，若没有可见版本，或首个可见版本已标记删除，就没有这行。参见<a href="./mysql-06-mvcc.html#visibility">版本链推演</a>。</p>
+<p><strong>解答：</strong><code>m_creator_trx_id</code> 标识视图创建者。<code>m_ids</code> 保存视图建立时其他活跃读写事务的 ID。<code>m_low_limit_id</code> 是当时尚未分配的事务 ID 起点，<code>m_up_limit_id</code> 取活跃集合最小值，集合为空时等于前者。先判断是否为<strong>本事务自己的写入，自己的版本可见</strong>。其他版本的 <code>DB_TRX_ID</code> 小于 <code>m_up_limit_id</code> 则可见，大于等于 <code>m_low_limit_id</code> 则不可见。中间区间内，只要不在活跃集合中就可见。不可见时沿 <code>DB_ROLL_PTR</code> 回溯，若没有可见版本，或首个可见版本已标记删除，就没有这行。</p>
 
 <p><strong>追问：</strong>为什么 m_ids 能用二分查找？</p>
 
@@ -40,7 +40,7 @@ topic: mysql
 
 <h2 id="q-692">RC 和 RR 都用了 MVCC，为什么只有 RR 能实现可重复读？</h2>
 
-<p><strong>解答：</strong>在同一事务内，RC 每次<strong>一致性读</strong>使用新视图，能读到两次查询之间其他事务提交的变化。RR 默认在首次 InnoDB 一致性读建立视图，后续一致性读复用它。也可在 RR 下用 <code>START TRANSACTION WITH CONSISTENT SNAPSHOT</code> 提前建立视图。锁定读不受这份旧快照限制，本事务自己的写入也可见。参见<a href="./mysql-06-mvcc.html#experiment">双会话对照实验</a>。</p>
+<p><strong>解答：</strong>在同一事务内，RC 每次<strong>一致性读</strong>使用新视图，能读到两次查询之间其他事务提交的变化。RR 默认在首次 InnoDB 一致性读建立视图，后续一致性读复用它。也可在 RR 下用 <code>START TRANSACTION WITH CONSISTENT SNAPSHOT</code> 提前建立视图。锁定读不受这份旧快照限制，本事务自己的写入也可见。</p>
 
 <p><strong>追问：</strong>RR 下如果事务一直不提交，ReadView 会不会导致读到很旧的数据？</p>
 
@@ -48,7 +48,7 @@ topic: mysql
 
 <h2 id="q-693">RR 下 MVCC 和 Next-Key Lock 是怎么配合防止幻读的？</h2>
 
-<p><strong>解答：</strong>同一 RR 事务中，重复<strong>一致性读</strong>复用读视图，因此看不到其他事务在建立快照后新插入的行。若一开始就用 <code>SELECT … FOR UPDATE</code> 或 <code>FOR SHARE</code> 锁定范围，引擎通常通过<strong>临键锁与间隙锁</strong>保护索引扫描涉及的范围，阻止其他事务在其中插入。先做快照读，后改用锁定读，可能看到后来提交的新行。实际范围还取决于索引与访问路径，参见<a href="./mysql-07-locks.html#matrix">加锁对照表</a>。</p>
+<p><strong>解答：</strong>同一 RR 事务中，重复<strong>一致性读</strong>复用读视图，因此看不到其他事务在建立快照后新插入的行。若一开始就用 <code>SELECT … FOR UPDATE</code> 或 <code>FOR SHARE</code> 锁定范围，引擎通常通过<strong>临键锁与间隙锁</strong>保护索引扫描涉及的范围，阻止其他事务在其中插入。先做快照读，后改用锁定读，可能看到后来提交的新行。实际范围还取决于索引与访问路径。</p>
 
 <p><strong>追问：</strong>唯一索引等值查询还会加间隙锁吗？</p>
 

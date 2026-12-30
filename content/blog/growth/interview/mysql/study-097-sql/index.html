@@ -32,7 +32,7 @@ topic: mysql
 
 <h2 id="q-627">SQL 中连接（JOIN）的本质是什么？各种 JOIN 有何区别？</h2>
 
-<p><strong>解答：</strong>JOIN 按连接条件组合两侧的行，一对多会生成多行结果。逻辑上的中间结果不要求一定创建物理临时表。INNER JOIN 只保留匹配组合，LEFT JOIN 还保留未匹配的左行并将右侧列补为 NULL，RIGHT JOIN 方向相反。条件可以是等值或范围，CROSS JOIN 不指定条件时得到笛卡尔积。可用<a href="./mysql-01-basics.html#join">三名用户的订单数</a>检验。</p>
+<p><strong>解答：</strong>JOIN 按连接条件组合两侧的行，一对多会生成多行结果。逻辑上的中间结果不要求一定创建物理临时表。INNER JOIN 只保留匹配组合，LEFT JOIN 还保留未匹配的左行并将右侧列补为 NULL，RIGHT JOIN 方向相反。条件可以是等值或范围，CROSS JOIN 不指定条件时得到笛卡尔积。</p>
 
 <p><strong>追问：</strong>ON 与 WHERE 在 LEFT JOIN 中的语义差别是什么？</p>
 
@@ -48,7 +48,7 @@ topic: mysql
 
 <h2 id="q-629">MySQL 的事务是自动提交的吗？视图有什么限制？</h2>
 
-<p><strong>解答：</strong>默认 <code>autocommit=1</code> 时，事务外独立执行的成功 DML 会自动提交。显式 START TRANSACTION 后可以执行多条语句，再 COMMIT 或 ROLLBACK。设置会话 <code>autocommit=0</code> 后仍能显式提交和回滚。部分 DDL 导致隐式提交，详见<a href="./mysql-05-transactions.html#boundaries">事务边界</a>。普通视图保存查询定义，不能在视图本身建索引，是否可更新取决于定义。</p>
+<p><strong>解答：</strong>默认 <code>autocommit=1</code> 时，事务外独立执行的成功 DML 会自动提交。显式 START TRANSACTION 后可以执行多条语句，再 COMMIT 或 ROLLBACK。设置会话 <code>autocommit=0</code> 后仍能显式提交和回滚。部分 DDL 导致隐式提交。普通视图保存查询定义，不能在视图本身建索引，是否可更新取决于定义。</p>
 
 <p><strong>追问：</strong>视图在权限控制和简化复杂查询上分别怎么用？</p>
 

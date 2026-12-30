@@ -8,7 +8,7 @@ topic: mysql
 
 <h2 id="q-694">MySQL 的 Server 层有哪些组件？各自负责什么？</h2>
 
-<p><strong>解答：</strong>Server 层负责连接认证、权限、解析与准备、计划优化、执行协调和 binlog 等工作。存储引擎负责记录访问及各自支持的并发与恢复机制，例如 InnoDB 的聚簇索引、MVCC、锁、undo 和 redo。MySQL 8.0 已移除旧版 Query Cache。参见<a href="./mysql-02-execution.html#engine">组件分工</a>。</p>
+<p><strong>解答：</strong>Server 层负责连接认证、权限、解析与准备、计划优化、执行协调和 binlog 等工作。存储引擎负责记录访问及各自支持的并发与恢复机制，例如 InnoDB 的聚簇索引、MVCC、锁、undo 和 redo。MySQL 8.0 已移除旧版 Query Cache。</p>
 
 <p><strong>追问：</strong>为什么权限校验在连接器和执行器各出现一次？</p>
 
@@ -24,7 +24,7 @@ topic: mysql
 
 <h2 id="q-696">一条查询 SQL 在 MySQL 内部的完整流程是什么？</h2>
 
-<p><strong>解答：</strong>以 MySQL 8.4 为例，物理连接建立时认证，语句在会话中解析、解析对象名并检查操作权限。优化器评估访问路径和关联顺序，执行器按计划调用引擎，再把结果返回客户端。权限检查分布在相应步骤中。旧版 Query Cache 已在 8.0 移除，InnoDB 仍可复用 Buffer Pool 中的页。见<a href="./mysql-02-execution.html#path">查单示例</a>。</p>
+<p><strong>解答：</strong>以 MySQL 8.4 为例，物理连接建立时认证，语句在会话中解析、解析对象名并检查操作权限。优化器评估访问路径和关联顺序，执行器按计划调用引擎，再把结果返回客户端。权限检查分布在相应步骤中。旧版 Query Cache 已在 8.0 移除，InnoDB 仍可复用 Buffer Pool 中的页。</p>
 
 <p><strong>追问：</strong>8.0 移除查询缓存后，这条链路少了哪一步、影响多大？</p>
 
@@ -32,7 +32,7 @@ topic: mysql
 
 <h2 id="q-697">一条更新语句的执行流程是什么？为什么更新不走查询缓存？</h2>
 
-<p><strong>解答：</strong>常规 InnoDB 更新沿执行计划定位并锁定记录，检查当前版本是否满足条件，写撤销信息，修改缓存页和相关索引并记录 redo。开启 binlog 时，在事务提交阶段协调引擎 prepare、记录 binlog 和引擎 commit。显式事务中 UPDATE 执行完成与提交成功是两件事。MySQL 8.4 没有旧版查询结果缓存。见<a href="./mysql-08-logs.html#recovery">断电时的恢复判断</a>。</p>
+<p><strong>解答：</strong>常规 InnoDB 更新沿执行计划定位并锁定记录，检查当前版本是否满足条件，写撤销信息，修改缓存页和相关索引并记录 redo。开启 binlog 时，在事务提交阶段协调引擎 prepare、记录 binlog 和引擎 commit。显式事务中 UPDATE 执行完成与提交成功是两件事。MySQL 8.4 没有旧版查询结果缓存。</p>
 
 <p><strong>追问：</strong>如果把 binlog 关闭，更新流程会少哪些步骤、有什么风险？</p>
 
