@@ -210,6 +210,13 @@ test("构建博客首页、文章、分类、标签、RSS 与 sitemap", async ()
     assert(!fs.existsSync(path.join(out, "blog/post-b.html")));
     const home = read("index.html");
     assert.doesNotMatch(home, /第一篇|一篇测试文章|post-a\.html|草稿|post-b\.html|阅读全文|data-post-row/);
+    // 首页标签和封面只显示项目名，内页保留文章标题，独立生成的缺页与订阅也要使用同一站名。
+    assert.ok(home.includes("<title>Hello fanyq</title>"));
+    assert.ok(home.includes("<h1>Hello fanyq</h1>"));
+    assert.ok(home.includes('property="og:site_name" content="Hello fanyq"'));
+    assert.ok(read("blog/post-a.html").includes("<title>第一篇 · Hello fanyq</title>"));
+    assert.ok(read("404.html").includes("<title>页面未找到 · Hello fanyq</title>"));
+    assert.ok(read("feed.xml").includes("<title>Hello fanyq</title>"));
     // 菜单统计只包含公开文章，首页分类区的入口只展示名称，空专题也不附加数量或状态。
     assert.match(home, /1 篇文章 · 1 个一级分类 · 2 个二级分类/);
     const directory = home.match(/<section id="categories"[\s\S]*?<\/main>/)[0];

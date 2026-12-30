@@ -1,4 +1,4 @@
-# Hello xhxy
+# Hello fanyq
 
 [首页](https://fanyongqing7.github.io/) · [全部文章](https://fanyongqing7.github.io/blog/) · [专题目录](https://fanyongqing7.github.io/blog/study-000-overview.html) · [RSS](https://fanyongqing7.github.io/feed.xml)
 
@@ -62,10 +62,10 @@ tags: [Java, 并发]
 
 ## 发布
 
-1. 通过测试后，提交并推送源码和附件。发布时 `src/`、`content/`、`scripts/` 和 `package.json` 需要与当前提交一致。
+1. 通过测试后，将源码和附件提交并推送到 [hello-fanyq](https://github.com/fanyongqing7/hello-fanyq)。发布时 `src/`、`content/`、`scripts/` 和 `package.json` 需要与当前提交一致。
 2. 运行 `npm run deploy`。脚本重新构建，通过独立 Git 索引将静态网站快进推送到 [fanyongqing7.github.io](https://github.com/fanyongqing7/fanyongqing7.github.io) 仓库的 `main` 分支，不会强制覆盖远端变更。
 3. 等 GitHub Pages 完成发布，再核对首页与文章页。仅推送源码不会改变线上站点。
 
-旧项目的 `gh-pages` 分支保留迁移时的网站副本。原 `/hello-xhxy/` 下的页面启用 JavaScript 后会自动转到根站，保留查询参数和题号。请将 RSS 订阅更新为 [根站订阅](https://fanyongqing7.github.io/feed.xml)。
+源码仓库的 `gh-pages` 分支保留迁移时的网站副本。根站的 `404.html` 兼容 `/hello-xhxy/` 和 `/hello-fanyq/` 下的首页及博客书签，启用 JavaScript 后会保留查询参数和题号。请使用 [根站订阅](https://fanyongqing7.github.io/feed.xml)。
 
 原来的工具与面试合并页会跳转到首页的开发工具与个人成长区域。原章节页面已撤下。GitHub Pages 通过 `404.html` 兼容旧版 `/java-guide/` 地址。启用 JavaScript 时，带 `#q-编号` 的书签跳到对应文章的该题，旧章节链接进入该章首篇，旧总览进入专题目录。禁用脚本时可从缺页提示进入归档。

@@ -4,7 +4,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { buildSite } = require("./build.cjs");
 const root = path.resolve(__dirname, "..");
-// 源码仍推送到 hello-xhxy，根站仓库只接收经过白名单筛选的静态产物。
+// 源码推送到 hello-fanyq，根站仓库只接收经过白名单筛选的静态产物。
 const pages = "https://github.com/fanyongqing7/fanyongqing7.github.io.git";
 // 正式博客的首页、错误页、文章、资源和订阅等文件均须齐全，遗留预览目录不进入发布树。
 const siteFiles = [".nojekyll", "404.html", "index.html", "assets", "blog", "feed.xml", "sitemap.xml"];
@@ -17,7 +17,7 @@ function selectSiteEntries(tree) {
 }
 // 使用独立索引收集被忽略的构建产物，绝不写入用户正在使用的暂存区。
 function createSiteTree(repository = root) {
-  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "hello-xhxy-publish-"));
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "hello-fanyq-publish-"));
   const git = (args, input) => execFileSync("git", args, { cwd: repository, input, encoding: "utf8", timeout: 25000, env: { ...process.env, GIT_INDEX_FILE: path.join(temporary, "index") }, stdio: ["pipe", "pipe", "pipe"] }).trim();
   try {
     git(["read-tree", "--empty"]);

@@ -8,6 +8,19 @@ const { parsePost, readCategories } = require("../scripts/build-blog.cjs");
 const source = join(__dirname, "../content/blog");
 const output = join(__dirname, "../dist");
 
+// 首页与博客内页支持离线打开，404 则可能由任意深度的缺失网址触发，分别校验图标路径。
+test("首页、博客内页和 404 都能引用已发布的标签页图标", () => {
+  // 覆盖公共模板的两种相对路径及独立生成的 404 根路径，避免内页错用首页地址。
+  for (const [page, prefix] of [["index.html", "./"], ["blog/index.html", "../"], ["404.html", "/"]]) {
+    const html = fs.readFileSync(join(output, page), "utf8");
+    // 两种格式均需声明为图标，且构建产物中必须存在对应的非空文件。
+    for (const file of ["assets/favicon.png", "assets/favicon.svg"]) {
+      assert.ok(html.includes('<link rel="icon" href="' + prefix + file + '"'), page + " -> " + file);
+      assert.ok(fs.statSync(join(output, file)).size > 0, file);
+    }
+  }
+});
+
 // 从真实文章目录反查两级分类、归档和站点地图，避免只统计生成器返回的文章而漏掉迁移中的缺页。
 test("所有公开 HTML 正文都按目录归类，共用阅读页且站内链接和图片可访问", () => {
   const home = fs.readFileSync(join(output, "index.html"), "utf8");
@@ -150,8 +163,8 @@ test("旧题号定位到博客正文，普通 404 和伪造的锚点不能指定
     ["blog/category-tools-career.html", "", "../index.html#group-tools"],
     ["missing.html", "#q-1", null]
   ]) {
-    // 旧项目路径和根站的历史题号都应进入根站文章，未知地址仍保留 404。
-    for (const prefix of ["/hello-xhxy/", "/"]) {
+    // 改名前后两种项目路径和根站的历史题号都应进入根站文章，未知地址仍保留 404。
+    for (const prefix of ["/hello-xhxy/", "/hello-fanyq/", "/"]) {
       let destination = null;
       // 以记录目标的替身代替浏览器导航，避免测试发出真实网络请求。
       const location = { pathname: prefix + path, hash, replace(url) { destination = url; } };
@@ -159,6 +172,22 @@ test("旧题号定位到博客正文，普通 404 和伪造的锚点不能指定
       const target = expected && new URL(expected, "https://example.invalid/blog/");
       assert.equal(destination, target && target.pathname + target.hash, prefix + path + hash);
     }
+  }
+  // 项目改名后旧书签可能直接落到根站 404，仅恢复站内博客地址，不允许双斜线跳转到站外。
+  for (const [pathname, expected] of [
+    ["/hello-xhxy/", "/"],
+    ["/hello-xhxy/blog/study-117-redis.html", "/blog/study-117-redis.html"],
+    ["/hello-fanyq/blog/", "/blog/"],
+    ["/hello-xhxy//example.invalid/", null],
+    ["/blog/missing.html", null]
+  ]) {
+    // 用完整的查询串和题号验证跳转后仍能打开原来的筛选结果或题目。
+    let destination = null;
+    const location = { pathname, search: "?q=Redis", hash: "#q-732" };
+    // 只记录页面请求的跳转地址，避免测试访问网络。
+    location.replace = url => { destination = url; };
+    script.runInNewContext({ location }, { timeout: 1000 });
+    assert.equal(destination, expected && expected + location.search + location.hash, pathname);
   }
 });
 
@@ -168,16 +197,20 @@ test("旧项目页面跳到根站，根站和本地不跳转，订阅和站点�
   const article = "blog/study-117-redis.html";
   const html = fs.readFileSync(join(output, article), "utf8");
   assert.ok(html.includes('rel="canonical" href="' + root + article + '"'));
+  // 页脚指向改名后的源码仓库，正式页面仍在独立的用户根站。
+  assert.ok(html.includes('href="https://github.com/fanyongqing7/hello-fanyq">GitHub</a>'));
   const script = new Script(html.match(/<script>([\s\S]*?)<\/script>/)[1]);
   // 固定同一个题号，即使查询条件看起来像外站地址也只能跳到已生成的正式页面。
   const suffix = "?next=//example.invalid/#q-732";
-  for (const base of [root + "hello-xhxy/", root, "file:///hello-xhxy/"]) {
+  // 仅 GitHub Pages 上的两种项目地址需要跳转，直接打开本地目录时保持离线。
+  const projects = [root + "hello-xhxy/", root + "hello-fanyq/"];
+  for (const base of [...projects, root, "file:///hello-xhxy/", "file:///hello-fanyq/"]) {
     const location = new URL(article + suffix, base);
     let destination;
     // 只收集跳转意图，模拟未设置过夜间主题的浏览器。
     location.replace = url => { destination = url; };
     script.runInNewContext({ location, localStorage: { getItem: () => null } }, { timeout: 1000 });
-    assert.equal(destination, base === root + "hello-xhxy/" ? root + article + suffix : undefined);
+    assert.equal(destination, projects.includes(base) ? root + article + suffix : undefined);
   }
   // 外部订阅器和搜索引擎依赖绝对地址，不能给它们发送旧项目路径。
   for (const name of ["feed.xml", "sitemap.xml"]) {

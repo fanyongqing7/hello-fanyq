@@ -1,5 +1,6 @@
 {
-  "name": "hello-xhxy",
+  "name": "hello-fanyq",
+  "displayName": "Hello fanyq",
   "private": true,
   "scripts": {
     "build": "node scripts/build.cjs",

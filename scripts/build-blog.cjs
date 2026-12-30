@@ -9,6 +9,8 @@ const SLUG_PATTERN = /^[a-z][a-z\d-]*$/;
 const FIELDS = ["title", "date", "summary", "tags", "draft", "topic"];
 
 const escape = value => String(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+// 项目显示名同时用于 HTML 文本、属性和 RSS 标题，统一转义一次，保留原有大小写和空格。
+const siteName = escape(require("../package.json").displayName);
 const displayDate = date => {
   const [year, month, day] = date.split("-");
   return year + "年" + Number(month) + "月" + Number(day) + "日";
@@ -280,7 +282,9 @@ async function buildBlog(root = path.resolve(__dirname, ".."), directory = path.
   });
   // 封面与正文由各页面分别生成，只有首页使用全屏高度。菜单统计只计入已发布的文章。
   const pageData = (rootPath, active, { title, description, canonical, ogType = "website", cover, body, scenery = "", extraHead = "" }) => ({
-    pageTitle: escape(title), description: escape(description), canonical, ogType,
+    // 首页标签只显示站名，内页在站名前保留各自的文章或栏目标题，方便区分多个标签页。
+    siteName, pageTitle: active === "home" ? siteName : escape(title) + " · " + siteName,
+    description: escape(description), canonical, ogType,
     scenery, cover, coverClass: active === "home" ? "cover-home" : ogType === "article" ? "cover-inner cover-post" : "cover-inner",
     stats: published.length + " 篇文章 · " + groups.length + " 个一级分类 · " + categories.length + " 个二级分类",
     root: rootPath, nav: navItems(rootPath, active), body, extraHead, year: String(new Date().getFullYear())
@@ -349,7 +353,7 @@ async function buildBlog(root = path.resolve(__dirname, ".."), directory = path.
     </div>`;
     // 先输出完整寄语供无脚本访问，只有首页会轮播。下箭头与菜单共用分类锚点。
     const cover = `
-      <h1>Hello xhxy</h1>
+      <h1>${siteName}</h1>
       <p class="cover-quote"><span>把问题想清楚，把答案写下来。</span></p>
       <a class="scroll-down" href="#categories" aria-label="浏览文章分类">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
@@ -379,7 +383,6 @@ async function buildBlog(root = path.resolve(__dirname, ".."), directory = path.
 </section>`;
     // 保留原首页地址和供搜索引擎使用的站点简介。
     return page(pageData("./", "home", {
-      title: "Hello xhxy · 把问题写清楚",
       description: "个人学习博客。记录 Java、系统设计、AI 工程和日常思考。",
       canonical: SITE,
       scenery, cover, body
@@ -400,7 +403,7 @@ async function buildBlog(root = path.resolve(__dirname, ".."), directory = path.
 <p class="empty" data-empty${published.length ? " hidden" : ""}>没有匹配的文章。</p>`;
     // 筛选控件放在封面下方，避免窄屏上的多个标签挤占标题区域。
     return page(pageData("../", "blog", {
-      title: "文章 · Hello xhxy",
+      title: "文章",
       description: "全部博客文章，共 " + published.length + " 篇。",
       canonical: SITE + "blog/",
       cover: "<h1>全部文章</h1>",
@@ -417,7 +420,7 @@ async function buildBlog(root = path.resolve(__dirname, ".."), directory = path.
     ).join("");
     // 没有标签时使用明确的空状态，避免显示没有内容的列表。
     return page(pageData("../", "tags", {
-      title: "标签 · Hello xhxy",
+      title: "标签",
       description: "按标签浏览全部博客文章。",
       canonical: SITE + "blog/tags.html",
       cover: `<h1>标签</h1><p>${tags.length} 个标签 · ${published.length} 篇文章</p>`,
@@ -478,7 +481,7 @@ ${directory}${directory || posts.length ? sections.join("\n") : '<p class="empty
 </nav>`;
     // 使用稳定的分类 ID 生成唯一网址，分类改名无需修改引用。
     return page(pageData("../", "category", {
-      title: current.name + " · Hello xhxy",
+      title: current.name,
       description: (group === current ? "" : group.name + " · ") + current.name + "，" + count + "。",
       canonical: SITE + "blog/category-" + current.id + ".html",
       cover: `<h1>${title}</h1><p>${parent}${count}</p>`,
@@ -527,7 +530,7 @@ ${directory}${directory || posts.length ? sections.join("\n") : '<p class="empty
 </div>`;
     // 摘要为可选字段，未设置时使用文章标题填充页面描述。
     return page(pageData("../", "blog", {
-      title: post.title + " · Hello xhxy",
+      title: post.title,
       description: post.summary || post.title,
       canonical: SITE + "blog/" + post.slug + ".html",
       ogType: "article",
@@ -546,7 +549,7 @@ ${post.tags.map(tag => "      <category>" + escape(tag) + "</category>\n").join(
     return `<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
   <channel>
-    <title>Hello xhxy</title>
+    <title>${siteName}</title>
     <link>${SITE}</link>
     <description>个人学习博客。</description>
     <language>zh-CN</language>
@@ -588,13 +591,19 @@ ${body}
     return `<!doctype html>
 <html lang="zh-CN">
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>页面未找到 · Hello xhxy</title>
+<title>页面未找到 · ${siteName}</title>
+<!-- 缺页地址可能嵌套多层，图标始终从站点根目录加载。 -->
+<link rel="icon" href="/assets/favicon.png" type="image/png" sizes="32x32">
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" sizes="any">
 <script>
-  // 旧项目与根站的历史书签共用映射，只移除路径开头的旧项目名。
-  const pathname = location.pathname.replace(/^\\/hello-xhxy\\//, "/");
+  // 改名前后的项目站共用根站映射，只移除路径开头完整匹配的仓库名。
+  const pathname = location.pathname.replace(/^\\/hello-(?:xhxy|fanyq)\\//, "/");
   // 旧的工具与面试合并入口已拆为相邻两组，旧书签直接定位到这两组所在的首页区域。
   if (pathname === "/blog/category-tools-career.html") {
     location.replace("/index.html#group-tools");
+  } else if (pathname !== location.pathname && /^\\/(?:index\\.html|blog\\/(?:[a-z][a-z\\d-]*\\.html)?)?$/.test(pathname)) {
+    // 仓库改名后旧书签可能落入根站 404，仅恢复首页和扁平博客路径，避免站外跳转及根站重复跳转。
+    location.replace(pathname + location.search + location.hash);
   }
   // 兼容曾经公开的总览和 11 个章节地址，其余未知页面保留正常的 404。
   const oldPage = /^\\/java-guide(?:\\/(?:index\\.html|chapter-(0[1-9]|1[01])\\.html)?)?$/.exec(pathname);

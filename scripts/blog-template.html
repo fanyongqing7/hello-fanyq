@@ -4,18 +4,21 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <title>{{pageTitle}}</title>
+  <!-- 按页面层级定位同一只柴犬，支持 SVG 的浏览器可直接缩放矢量图标。 -->
+  <link rel="icon" href="{{root}}assets/favicon.png" type="image/png" sizes="32x32">
+  <link rel="icon" href="{{root}}assets/favicon.svg" type="image/svg+xml" sizes="any">
   <meta name="description" content="{{description}}">
   <link rel="canonical" href="{{canonical}}">
   <meta property="og:type" content="{{ogType}}">
-  <meta property="og:site_name" content="Hello xhxy">
+  <meta property="og:site_name" content="{{siteName}}">
   <meta property="og:title" content="{{pageTitle}}">
   <meta property="og:description" content="{{description}}">
   <meta property="og:url" content="{{canonical}}">
   <meta name="theme-color" content="#163f76">
   <!-- 在样式表生效前恢复上次的选择，避免夜间阅读时翻页先闪出白底。 -->
   <script>
-    // 旧项目站保留同名静态页，按构建时固定的正式地址跳转，同时保留搜索条件和题号书签。
-    if (location.hostname === "fanyongqing7.github.io" && location.pathname.startsWith("/hello-xhxy/")) {
+    // 仓库改名前后的项目页都跳到固定的根站地址，保留搜索条件和题号，离线副本不跳转。
+    if (location.hostname === "fanyongqing7.github.io" && /^\/hello-(?:xhxy|fanyq)\//.test(location.pathname)) {
       location.replace("{{canonical}}" + location.search + location.hash);
     }
     // 继续正常渲染用户根站和离线副本，旧项目页禁用脚本时仍可直接阅读。
@@ -27,7 +30,7 @@
       console.warn("读取博客主题失败，使用日间配色", error.name);
     }
   </script>
-  <link rel="alternate" type="application/rss+xml" title="Hello xhxy" href="{{root}}feed.xml">
+  <link rel="alternate" type="application/rss+xml" title="{{siteName}}" href="{{root}}feed.xml">
   <link rel="stylesheet" href="{{root}}assets/blog.css">
   <!-- 禁用脚本时只隐藏依赖即时筛选的操作，文章和原生菜单链接仍可阅读、访问。 -->
   <noscript><style>.menu-search,.archive-tools{display:none}</style></noscript>
@@ -60,7 +63,7 @@
       <button class="close-menu" popovertarget="site-menu" popovertargetaction="hide" aria-label="关闭菜单">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18 M6 6l12 12"/></svg>
       </button>
-      <a class="brand" href="{{root}}index.html">Hello xhxy</a>
+      <a class="brand" href="{{root}}index.html">{{siteName}}</a>
       <p>{{stats}}</p>
       <!-- 将关键词交给文章归档页，搜索范围始终覆盖全部已发布的文章。 -->
       <form class="menu-search" action="{{root}}blog/index.html" role="search">
@@ -80,8 +83,8 @@
   <!-- 所有博客内容共享同一阅读栏，跳转时越过头图并接收键盘焦点。 -->
   <main id="main" tabindex="-1">{{body}}</main>
   <footer class="site-footer">
-    <span>© {{year}} Hello xhxy</span>
-    <a href="https://github.com/fanyongqing7/hello-xhxy">GitHub</a>
+    <span>© {{year}} {{siteName}}</span>
+    <a href="https://github.com/fanyongqing7/hello-fanyq">GitHub</a>
     <a href="{{root}}feed.xml">RSS</a>
     <a class="back-top" href="#top" aria-label="回到顶部"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 7-7 7 7 M12 19V5"/></svg></a>
   </footer>

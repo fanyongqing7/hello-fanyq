@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <title>Hello fanyq · 柴犬</title>
+  <!-- 取自三张首页封面里同行的小狗，底色和描边共用轮廓，耳尖与脸颊外侧保持透明。 -->
+  <defs>
+    <path id="face" d="M3.5 13C3 8 3.6 1.5 6 1.5Q8 1.5 12 7Q16 6 20 7Q24 1.5 26 1.5C28.4 1.5 29 8 28.5 13Q31 17 30.5 21C29.7 27 23 30 16 30S2.3 27 1.5 21Q1 17 3.5 13Z"/>
+  </defs>
+  <use href="#face" fill="#fa9030"/>
+  <path fill="#a94124" d="M6 11C5.8 9 6 5.4 6.6 5.4Q7.2 5.4 9.5 8Q7.5 9 6 11ZM26 11C26.2 9 26 5.4 25.4 5.4Q24.8 5.4 22.5 8Q24.5 9 26 11Z"/>
+  <!-- 连成一片的浅色口鼻和两点白眉，在深色标签栏上仍能看清表情。 -->
+  <g fill="#fff6df">
+    <path d="M1.5 19C7 19 7.5 22 11 19.4Q16 15.4 21 19.4C24.5 22 25 19 30.5 19C30.5 26 24.5 30 16 30S1.5 26 1.5 19Z"/>
+    <ellipse cx="10" cy="12.4" rx="1.9" ry="1.2" transform="rotate(-22 10 12.4)"/>
+    <ellipse cx="22" cy="12.4" rx="1.9" ry="1.2" transform="rotate(22 22 12.4)"/>
+  </g>
+  <!-- 缩到 16 像素时深蓝外框仍有一像素以上，双眼中心落在像素中心。 -->
+  <use href="#face" fill="none" stroke="#172c4a" stroke-width="2.5"/>
+  <g fill="#172c4a">
+    <ellipse cx="9" cy="17" rx="1.7" ry="1.85"/>
+    <ellipse cx="23" cy="17" rx="1.7" ry="1.85"/>
+    <path d="M13 21C13 19.2 19 19.2 19 21C19 22 17 23.6 16 23.6S13 22 13 21Z"/>
+    <path d="M12 24Q14 26.5 16 24.6Q18 26.5 20 24M16 22V24.6" fill="none" stroke="#172c4a" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>
