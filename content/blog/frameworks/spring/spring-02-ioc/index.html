@@ -1,0 +1,66 @@
+<!--
+title: Spring 02｜IoC 与 DI，多个库存实现如何注入
+date: 2026-12-23
+summary: 通过中心仓、前置仓和预占凭证，推导构造器选择、限定符、集合注入与作用域。沿 resolveDependency 找出候选冲突，比较直接注入与 ObjectProvider 获取原型的区别。
+tags: [Java, Spring, IoC, DI, 依赖注入]
+-->
+<p><a href="./spring-00-guide.html">Spring 复习地图</a> · 第 02 / 12 篇</p>
+<p>原来只有中心仓，订单服务构造器写一个 <code>Stock</code> 就能工作。新开前置仓后，普通订单仍走中心仓，快送订单要走前置仓，盘点任务却需要查两边的库存。三个注入点要怎样声明？</p>
+<blockquote><p><strong>30 秒回答</strong>　IoC 指把对象的创建和协作关系交给外部安排。DI 是实现它的一种方式，由装配方把依赖传进来。对固定的必需依赖，我用构造器注入。Spring 根据注入点的类型和限定条件筛选候选。普通单值用 @Primary 表达默认选择，快送用 @Qualifier 收窄范围，盘点用 Map 注入所有符合条件的仓库。每次业务调用都需要的新凭证，再通过 ObjectProvider 按需获取。</p></blockquote>
+
+<h2 id="definition">从一条 Bean 定义到真正的库存对象</h2>
+<p>业务写下 <code>Stock central()</code> 工厂方法，Spring 登记的 BeanDefinition 描述名称对应的创建方式、作用域、延迟初始化等信息。之后才会调用方法取得 Stock。一个定义既可以让多位调用者共享同一实例，也可以每次查找都创建实例。直接用 <code>registerSingleton</code> 放入现有实例则是另一条路径，容器预期该对象已经完成初始化。</p>
+<table>
+<thead><tr><th>名词</th><th>职责</th><th>如何辨认</th></tr></thead>
+<tbody>
+<tr><td>BeanFactory</td><td>查找和管理 Bean 的基础接口</td><td>调用 getBean 获取对象。单靠接口名无法推断是否已预实例化</td></tr>
+<tr><td>DefaultListableBeanFactory</td><td>可登记、列举定义，也执行自动装配</td><td>在注解上下文内部负责解析 Stock 候选和创建实例</td></tr>
+<tr><td>ApplicationContext</td><td>扩展容器能力，提供资源加载、事件、国际化，刷新时组织处理器</td><td>AnnotationConfigApplicationContext 可从配置类启动</td></tr>
+<tr><td>FactoryBean&lt;T&gt;</td><td>一个受管工厂，负责提供产品 T</td><td>假设名为 stock，getBean("stock") 取产品，getBean("&amp;stock") 取工厂</td></tr>
+</tbody>
+</table>
+<p>如何把定义放进去？自己维护的实现类可以让 <code>@ComponentScan</code> 发现 <code>@Service</code> 等组件，第三方客户端可以在配置类中写 <code>@Bean</code>。模块装配可用 <code>@Import</code> 导入配置，按元数据选择类可用 ImportSelector。确实要按一组仓库配置生成多个独立定义，可以通过 ImportBeanDefinitionRegistrar 或直接向注册表登记。若仓库只是数据库中的业务数据，随时会新增和下线，通常让仓库查询服务处理更合适。</p>
+
+<h2 id="constructor">Spring 怎样知道要调用哪个构造器？</h2>
+<p>普通 Java 业务类只有一个构造器时，即使没写 <code>@Autowired</code>，注解上下文也能用它。多构造器时，可显式标出一个必选构造器。若有多个 <code>@Autowired(required=false)</code> 候选，容器尝试从能满足的方案中选取参数较多的合适构造器。没有标注时还要看主构造器、默认无参构造器等条件，不能仅凭参数数量预言结果。</p>
+<ul>
+<li><strong>构造器注入。</strong>必需的仓库依赖进入构造器，可以保存为 final 字段。测试传入假仓库即可。若两个服务的构造器强制互相依赖，会在创建阶段暴露设计问题。</li>
+<li><strong>Setter 注入。</strong>适合允许先有默认值、随后调整的依赖。Setter 通常在构造后调用，构造器无法依赖这次赋值。仅仅改成 Setter 并不会让一个必需依赖自动变成可选。</li>
+<li><strong>字段注入。</strong>容器能在实例化之后为字段赋值。手动 new 时这个动作不会发生，缺失依赖可能直到业务调用才暴露。对普通服务，显式构造参数更容易检查。</li>
+</ul>
+
+<h2 id="selection">同一个 Stock 类型，为什么能注入三种结果？</h2>
+<p>实验中两个 Bean 分别名为 central 和 local。central 标了 <code>@Primary</code>，local 标了 <code>@Qualifier("fast")</code>。fast 描述配送能力，与两个 Bean 的名称都不同。读图时先看左侧注入点要求几个对象，再看留下了哪些候选。</p>
+<a href="./images/selection.svg" target="_blank" rel="noopener"><img src="./images/selection.svg" alt="单个 Stock 默认选择主候选 central，带 fast 限定符的 Stock 只匹配 local，不加限定的 Map 同时注入 central 和 local。"></a>
+<p><a href="https://docs.spring.io/spring-framework/reference/core/beans/annotation-config/autowired-qualifiers.html">限定符</a>描述符合条件的一组候选，Bean 名也可作为默认限定值。若再增加一个同样标 fast 的北区前置仓，单值快送注入点仍可能歧义。需要全部快送仓时可以给 <code>List&lt;Stock&gt;</code> 加同样的限定符。需要按名称查找时用 <code>Map&lt;String, Stock&gt;</code>，键是 Bean 名。对客户端传来的仓库编号应该先校验业务授权和映射，避免外部输入直接决定内部 Bean 的选择。</p>
+<p>Spring 6.2 还有 <code>@Fallback</code>。例如两种备用实现都标为 fallback，只有中心仓是普通候选，单值装配能优先选中唯一的普通候选。集合注入仍可包含备用项。这个注解决定装配时的选择，中心仓运行时断网不会触发自动切仓。</p>
+
+<h2 id="source">在 resolveDependency 观察候选如何变化</h2>
+<p>跟到 Spring Framework 6.2.15 的 <a href="https://github.com/spring-projects/spring-framework/blob/v6.2.15/spring-beans/src/main/java/org/springframework/beans/factory/support/DefaultListableBeanFactory.java#L1658-L1768">DefaultListableBeanFactory.doResolveDependency</a>。可在断点中查看 descriptor 的依赖类型、泛型、限定注解与依赖名称。构造器参数由构造器解析流程提出请求，字段和方法上的 @Autowired 则由 AutowiredAnnotationBeanPostProcessor 在属性填充阶段处理。</p>
+<ol>
+<li>对可直接按依赖名或限定名定位的标准请求，6.2 有快捷路径。它仍会检查类型、候选资格、首选冲突等条件。用参数名参与匹配时，还要确认编译保留了参数名称，例如使用 <code>-parameters</code>。</li>
+<li>集合、数组和 Map 等请求走多值解析。普通单值路径通过 findAutowireCandidates 找到类型匹配且有资格的候选。泛型也是匹配条件，可以区分不同类型参数的仓储。</li>
+<li>单值请求有多个候选时，观察 <a href="https://github.com/spring-projects/spring-framework/blob/v6.2.15/spring-beans/src/main/java/org/springframework/beans/factory/support/DefaultListableBeanFactory.java#L2046-L2135">determineAutowireCandidate</a>。它先判断首选或唯一的非备用候选，再考虑依赖名、限定建议名、最高优先级等。仍不唯一时，普通必选单值注入会报错。</li>
+</ol>
+<p><code>@Resource</code> 在 Spring 的常见用法是标在字段或 Setter 上，显式给出 name 时按名称找兼容对象。未给 name 时默认从字段名或属性名推导，默认配置下名称不存在才可回退到类型解析。名称已经命中但对象类型不符，要查同名定义冲突。构造器参数需要限定条件时可以用 @Qualifier。</p>
+
+<h2 id="experiment">仓库选对了，两笔订单的凭证为什么相同？</h2>
+<p>先按<a href="./spring-00-guide.html#lab">实验准备</a>准备依赖，下载 <a href="./files/StockChoice.java" download="StockChoice.java">StockChoice.java</a> 到同一目录。Reservation 是单例，Ticket 是 prototype。先猜再次获取 Reservation 后它的 fixed 字段有没有变化，再猜连续两次调用提供者的 getObject 会得到什么。</p>
+<pre><code>java -cp "lib/*" StockChoice.java</code></pre>
+<pre><code>ordinary=C, express=L, all=2, fixedSame=true, freshSame=false</code></pre>
+<p>实验检查两个 Map 键及其引用身份。普通仓库是 C，快送仓是 L。创建单例时，直接注入 Ticket 只触发一次原型解析。下次拿到同一 Reservation 时，读取字段不会再次请求容器。提供者则在每次调用时向容器解析 Ticket，本例的工厂方法每次都创建新对象。</p>
+<p><strong>变式</strong>　删除 central 的 @Primary，保留参数名 ordinary，两个仓库都符合它的类型。刷新时应从 UnsatisfiedDependencyException 的原因链找到 NoUniqueBeanDefinitionException。恢复 @Primary，再把注入点的 fast 改为不存在的 cold，观察这次变成缺少合格候选。两种现象都可能以“依赖注入失败”开头，但处理方向相反。</p>
+
+<h2 id="scope">作用域和线程安全要分别回答</h2>
+<p><a href="https://docs.spring.io/spring-framework/reference/core/beans/factory-scopes.html">singleton、prototype 和 Web 作用域</a>规定容器在什么范围内复用实例。request 对应一次请求，session 对应一次会话，application 对应 ServletContext，websocket 对应一个 WebSocket 会话。长寿命单例若需要当前请求的对象，可以注入作用域代理或提供者，在作用域有效时使用。</p>
+<p>报价服务把当前订单号写到单例字段，线程甲写完后，线程乙可能覆盖它。单例注册时的同步无法保护这段业务操作。优先让订单号停留在方法参数或局部变量中。共享计数可以用原子更新，跨字段约束需要合适的同步或不可变快照。把一个可变原型直接放进单例字段，实验已经说明它仍可能被所有线程共享。</p>
+
+<h2 id="quiz">递进追问 · 每次改一个注入条件</h2>
+<details><summary>追问 1 · 没有 Spring，手动传入 Stock 算 DI 吗？</summary><p>算。只要创建方把协作者传入，服务就不必自己查找或创建依赖。Spring 额外承担了读取配置、解析候选和管理生命周期的工作。见<a href="./study-148-spring.html#q-867">IoC 与 DI</a>。</p></details>
+<details><summary>追问 2 · 标了 @Primary，为什么所有仓库的列表还有两项？</summary><p>首选规则处理单值歧义。列表本身需要多个候选。若只要支持快送的仓库，给列表加限定条件。若还要求 List 的排列顺序，可用 @Order 等排序信息，排序和实例化顺序仍是两件事。</p></details>
+<details><summary>追问 3 · ObjectProvider.getIfAvailable 能吞掉候选冲突吗？</summary><p>在没有对象时它能返回 null，但多个对象无法确定唯一项时仍可报错。getIfUnique 在没有唯一结果时也可以返回 null。若冲突本身属于配置错误，应在启动检查时明确失败。</p></details>
+<details><summary>追问 4 · 为什么给字段加 required=false 后会出现空指针？</summary><p>没有满足条件的 Bean 时该字段可以保持初值。之前没有赋值就仍是 null。要先定义缺省业务行为，或通过 Optional 把缺失明确表达出来。多个候选争用一个位置时仍要处理歧义。</p></details>
+<details><summary>追问 5 · 名为 stock 的 FactoryBean 是单例，产品一定也是单例吗？</summary><p>工厂本身和产品分别判断。单例工厂可以通过 isSingleton 返回 false，告诉容器产品不按单例缓存。若希望每次不同，getObject 的实现也必须产生独立产品。参见<a href="./study-145-spring.html#q-853">容器接口与工厂 Bean</a>。</p></details>
+<details><summary>追问 6 · 新增一个仓库后服务启动失败，如何确定修复方式？</summary><p>定位失败的构造参数，核对名字、类型、泛型、限定条件和启用的配置环境。候选为空查扫描与条件，候选过多查默认选择，真正需要动态路由时改为集合并明确路由规则。用<a href="./study-147-spring.html#q-864">依赖注入相关注解</a>重新口述这三条分支。</p></details>
+<hr>
+<p><a href="./spring-01-architecture.html">← 01 Spring 架构</a> · <a href="./spring-00-guide.html">复习地图</a> · <a href="./spring-03-lifecycle.html">03 Bean 生命周期 →</a></p>

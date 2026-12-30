@@ -1,0 +1,66 @@
+<!--
+title: 设计模式 11｜装饰器模式，读了 1 个字节为什么统计到 4 个？
+date: 2026-12-23
+summary: 在 BufferedInputStream 两侧各放一个计数器，用 JDK 17 复现预读、短读和 EOF。沿 FilterInputStream 的三个 read 入口，辨别装饰器、代理与适配器。
+tags: [Java, 设计模式, 装饰器模式, Java IO]
+-->
+<p><a href="./dp-00-guide.html">设计模式复习地图</a> · 第 11 / 21 篇</p>
+<blockquote><p><strong>30 秒回答</strong>　装饰器和被包装对象遵守同一份接口约定。装饰器持有内层对象，把原有工作交给它，在调用前后加上独立的行为。这样可以给某一个输入流加缓冲、计数，或同时加两者。代价是调用层次更深，交换两层的位置还可能改变结果。</p></blockquote>
+
+<h2 id="problem">同一份导入文件，进度条应该显示多少？</h2>
+<p>一个订单导入器从本地文件和对象存储读取 CSV。产品要知道解析器已经取走多少字节，运维要知道从数据源读走了多少字节。原实现给文件流派生了一个计数子类，又在远程下载逻辑里复制了同样的计数。加缓冲后，进度条在解析器读出第一行之前就跳了一大步。</p>
+<p>先给两个指标分别取名。<strong>交付量</strong>记录解析器从字节流实际拿到的数据。<strong>取回量</strong>记录缓冲区向它下面的数据源取回的数据。它们可以同时成立。后者仍不等于网卡流量，因为底层客户端也可能预取、压缩或重试。</p>
+<p>重构后，数据源只需提供 <code>InputStream</code>。计数类只认识这份接口，缓冲类也一样。两种能力可以独立装配，无需为每种数据源提供“带计数”“带缓冲”“两者都有”的子类。</p>
+<pre><code>解析器
+  ↓ read()
+ReadMeter 外层          记录交付量
+  ↓
+BufferedInputStream     缓冲区容量为 4
+  ↓
+ReadMeter 内层          记录取回量
+  ↓
+ByteArrayInputStream    数据为 0、1、2、3、4</code></pre>
+
+<h2 id="experiment">先预测两次计数，再运行</h2>
+<p>下载 <a href="./files/ReadMeter.java" download="ReadMeter.java">ReadMeter.java</a>。用 JDK 17 执行 <code>java ReadMeter.java</code>。程序只用内存中的五个字节，第一次读出的值特意设成 0。假如你把成功条件写成“大于 0”，第一个断言就会失败。</p>
+<table>
+<thead><tr><th>解析器的动作</th><th>外层累计</th><th>内层累计</th><th>缓冲区内还剩</th></tr></thead>
+<tbody>
+<tr><td>读一个字节，得到 0</td><td>1</td><td>4</td><td>3</td></tr>
+<tr><td>读三个字节，得到 1、2、3</td><td>4</td><td>4</td><td>0</td></tr>
+<tr><td>再要两个字节，只得到 4</td><td>5</td><td>5</td><td>0</td></tr>
+<tr><td>再次读取，返回 −1</td><td>5</td><td>5</td><td>0</td></tr>
+</tbody>
+</table>
+<p>这个结果依赖具体的内存流和缓冲配置。换成网络流，一次读取可以只拿到部分数据。把第一个动作换成一次请求八个字节，OpenJDK 17 的 <a href="https://github.com/openjdk/jdk17u/blob/jdk-17.0.13%2B11/src/java.base/share/classes/java/io/BufferedInputStream.java">BufferedInputStream.read1</a> 在缓冲为空、请求长度至少等于缓冲容量、没有有效 mark 时，甚至会把目标数组直接交给内层读取。</p>
+
+<h2 id="write">手写计数器时，为什么只重写 read() 会漏？</h2>
+<p>打开 <a href="https://github.com/openjdk/jdk17u/blob/jdk-17.0.13%2B11/src/java.base/share/classes/java/io/FilterInputStream.java">FilterInputStream</a>，分别追三个重载。无参方法把请求交给内层的无参方法。单参数数组方法调用当前对象的三参数方法。三参数方法默认直接交给内层批量读取，不会逐个调用外层的无参方法。</p>
+<pre><code>/** 在 FilterInputStream 子类中统计一次批量读取实际交付的字节数。 */
+@Override
+public int read(byte[] target, int offset, int length) throws IOException {
+    // 保留委托对象对数组范围的验证和异常，读取失败时不提前记账。
+    int n = super.read(target, offset, length);
+    // 请求长度只是上限，EOF 和零长度读取都不增加计数。
+    if (n &gt; 0) {
+        bytes += n;
+    }
+    return n;
+}</code></pre>
+<p>无参方法返回的是字节的值，需要用 <code>value &gt;= 0</code> 判断是否加一。数组方法返回的是数量，按正数累加即可。若给单参数和三参数方法各加一次计数，又调用父类的单参数方法，一次批量读取就可能被算两遍。</p>
+
+<h2 id="contract">哪些行为需要提前约定？</h2>
+<ul>
+<li><strong>跳过和重读。</strong>本例统计成功交付的字节。skip 跳过的数据不计入外层，reset 后重新交付的字节再次计入。因此它不能直接表示文件的绝对偏移，也不能保证进度百分比不超过 100%。</li>
+<li><strong>异常与关闭。</strong>示例让异常向上传递。对于“先写了部分数据再抛异常”的底层实现，本层看不到确定的返回长度。组装方统一关闭最外层，提前关闭内层会让后面的读取失去数据源。</li>
+<li><strong>并发与开销。</strong>一个解析任务独占整条流。把计数器换成原子变量也无法让多个解析器各自拥有独立位置。若只在一个循环里统计一个数字，直接累加更清楚。</li>
+</ul>
+<p>面试里还可以换一个业务例子。给查询服务加计时和缓存，计时器放在缓存外侧能看到命中请求的耗时，放在缓存内侧只记录真正下探的调用。只要能回答“谁能观察到这次请求”，就能解释装配顺序。</p>
+
+<h2 id="quiz">连续追问 · 同样持有一个委托对象，为什么判断会不同？</h2>
+<details><summary>第一问 · 代码里有 extends，怎么还能说用组合复用？</summary><p>继承 FilterInputStream 让 ReadMeter 获得一致的类型和默认转发逻辑。实际读取能力来自构造时传入的对象。可以把文件流换成内存流而保持计数类不变，这就是组合发挥作用的位置。</p></details>
+<details><summary>第二问 · 计时装饰器和访问代理的类图能一样吗？</summary><p>可以。逐层叠加统计能力时，关心每层给原操作增加了什么。权限代理关心调用是否允许到达目标。形状相同的包装代码可能同时承担两种职责，解释时要说清主要动机。参阅<a href="./dp-06-proxy.html">代理模式</a>。</p></details>
+<details><summary>第三问 · InputStreamReader 也接收一个流，为什么归为适配器？</summary><p>它把字节输入转换成 Reader 的字符读取约定。原先依赖 InputStream 的调用方不能直接拿它当字节流使用。随后包装的 BufferedReader 则仍是 Reader，增加字符缓冲和行读取能力。</p></details>
+<details><summary>第四问 · MyBatis 查到二级缓存就不访问内层，还能算装饰器吗？</summary><p>能。装饰器必须保留对外约定，并无每次都转发的硬性要求。<a href="./dp-18-mybatis.html">CachingExecutor</a> 与内层都实现 Executor，在满足缓存条件时复用结果，未命中再委托。</p></details>
+
+<p><a href="./dp-10-observer.html">← 上一篇 · 观察者模式</a>　<a href="./dp-00-guide.html#week">系列目录 ↑</a>　<a href="./dp-12-adapter.html">下一篇 · 适配器模式 →</a></p>

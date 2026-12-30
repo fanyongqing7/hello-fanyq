@@ -1,0 +1,85 @@
+<!--
+title: 消息队列 04｜Kafka 核心原理，从分区写入到消费位点
+date: 2026-12-23
+summary: 支付事件写到了分区 1 的 offset 42，为什么积分仍会漏发或重发？沿着 Kafka 4.1 的写入、复制和消费流程，推演 ISR 变化、分区交接与事务边界。
+tags: [消息队列, Kafka, 消费者组, 消息可靠性]
+-->
+
+<p><a href="./mq-00-guide.html">消息队列学习地图</a> · 第 04 / 08 篇</p>
+<p>订单 <code>O-42</code> 支付成功。生产者收到了发送成功的回调，通知服务也发了短信，用户的积分却没变。如果你只能再查一条记录，会查 Kafka 的写入日志、积分组的消费位点，还是支付单 <code>P-42</code> 对应的积分流水？</p>
+<blockquote><p><strong>30 秒回答</strong>　Kafka 把一个主题拆成多条可并行读写的分区日志，给每个分区维护多个副本。生产者收到的确认描述写入结果，消费组提交的位点决定重启后从哪里读。要判断积分是否到账，先查积分流水，再拿位点和日志去解释它为什么缺失或重复。</p></blockquote>
+
+<h2 id="architecture">一条支付消息会经过哪些角色？</h2>
+<p>以下采用 Apache Kafka 4.1 和 Java 客户端，使用 <code>subscribe()</code> 自动分配分区的普通消费组。假设支付服务向主题 <code>payments</code> 发布事件 <code>PaymentSucceeded</code>，事件编号为 <code>E-77</code>。订单号用作分区键，支付单号用来识别一次支付。主题有 3 个分区，每个分区有 3 个副本。</p>
+<table>
+<thead><tr><th>角色</th><th>在这次支付中做什么</th></tr></thead>
+<tbody>
+<tr><td>生产者</td><td>向初始地址中的 Broker 查询元数据，找到目标分区的 Leader，直接向它发送记录。</td></tr>
+<tr><td>Broker</td><td>承载分区副本。假设分区 1 的 Leader 在甲，乙、丙上的 Follower 主动从甲拉取数据。乙也可以同时是分区 2 的 Leader。</td></tr>
+<tr><td>控制器</td><td>通过 <a href="https://kafka.apache.org/41/operations/kraft/">KRaft</a> 复制集群元数据，活动控制器负责管理分区 Leader 等变更。每条支付消息的数据传输都绕过控制器。</td></tr>
+<tr><td>消费者</td><td>积分服务用 <code>points</code> 组，通知服务用 <code>notify</code> 组，各自读取支付事件。每组都有自己的进度，组内成员分担分区。</td></tr>
+</tbody>
+</table>
+<p>这里有两个不同的扩容目标。增加分区可以让更多消费者分摊工作。增加副本让同一份日志有更多备份，也增加复制流量。即使 9 份副本分散到了 9 台机器，只订阅这个主题的积分组仍然最多有 3 个成员同时分到分区。</p>
+
+<h2 id="producer">从 send 到回调，谁决定顺序？</h2>
+<ol>
+<li><strong>选分区。</strong>Java 生产者序列化键和值。当没有指定分区、沿用默认分区策略且提供了键时，客户端根据键的字节做哈希。这种映射依赖键的序列化、分区算法和分区数。扩分区前先评估旧订单后续事件会不会换分区。为方便推演，本文为 <code>O-42</code> 显式指定分区 1。</li>
+<li><strong>攒批次。</strong>记录进入对应分区的缓冲区，后台线程把可发送的批次组装成请求。<code>batch.size</code> 控制批次大小，<code>linger.ms</code> 给未满的批次留出等待时间。Kafka 4.1 默认等待上限为 5 毫秒，批次满了就可以提前发出。拥塞时总延迟仍可能更长。</li>
+<li><strong>看结果。</strong><code>send()</code> 通常返回一个 Future。获取元数据或等待缓冲空间时，调用本身也可能阻塞或失败。异步发出后，还要通过回调或 Future 处理最终结果，超时要考虑“写入成功但响应丢失”的可能。</li>
+</ol>
+<p>即便同一订单始终进同一分区，两个独立生产者同时发支付和退款事件，Kafka 也只能记录它们实际追加的先后。需要业务因果顺序时，让上游按订单有序发布，下游校验状态转换或版本号。参见 <a href="https://kafka.apache.org/41/configuration/producer-configs/">生产者分区、批量与重试配置</a>。</p>
+
+<h2 id="storage">分区日志怎样找到 offset 42？</h2>
+<p>Leader 把支付事件追加到分区 1，分配 <code>offset = 42</code>。定位这条记录需要主题、分区和位点三项。分区 2 也可以有自己的 42。位点表示逻辑位置，不能拿它当文件中的字节地址或全局业务编号。</p>
+<p>每个分区副本的日志拆成多个段（Segment），新记录写入活跃段。假设三个段的起始位点依次为 0、32、64。稍后回查 42，先定位起点为 32 的段。若稀疏索引中不超过 42 的最近索引项指向 40，就从对应的文件位置往后找，定位含有目标记录的批次。这样可以用较小的索引换取一小段顺序扫描。可对照 <a href="https://github.com/apache/kafka/blob/4.1.0/storage/src/main/java/org/apache/kafka/storage/internals/log/LogSegment.java#L342-L370">LogSegment.translateOffset</a>。</p>
+<p>积分组读完后，记录仍可供通知组读取。采用 <code>delete</code> 清理策略时，Kafka 按时间或大小等条件<a href="https://kafka.apache.org/41/implementation/log/">以段为单位清理</a>，不会等最慢的消费者赶上。如果要补算半年前的积分，先确认原始支付流水或归档仍在，重置位点无法恢复已删的数据。</p>
+
+<h2 id="replication">三副本、最小同步数为 2，究竟等几份？</h2>
+<p>回到刚写入 42 的瞬间。LEO 表示一个副本日志末尾的下一个位置，甲追加后 LEO 到了 43。ISR 是跟得上复制进度的副本集合，包括 Leader。乙、丙可以短暂落后，持续跟不上才可能被移出。HW 是高水位，普通消费者只能读取它之前的记录。甲的 LEO 到了 43，HW 仍为 42 时，消费者还读不到这次支付。</p>
+<p>生产者的 <code>acks=0</code> 不等服务端确认，<code>acks=1</code> 等 Leader 本地追加，<code>acks=all</code> 则等待当前 ISR 都复制到这条记录。Kafka 4.1 默认是 <code>all</code>。下面固定 <code>acks=all</code>，并将主题的 <a href="https://kafka.apache.org/41/configuration/topic-configs/">min.insync.replicas</a> 设为 2，假设每次写入期间 ISR 不再变化。</p>
+<table>
+<thead><tr><th>发起写入时的 ISR</th><th>成功条件</th><th>对支付服务的影响</th></tr></thead>
+<tbody>
+<tr><td>甲、乙、丙</td><td>三份都要跟上</td><td>丙较慢时，即使甲、乙已经写好，也要等丙。</td></tr>
+<tr><td>甲、乙</td><td>两份都要跟上</td><td>丙已移出 ISR，本次确认不用等它。</td></tr>
+<tr><td>只有甲</td><td>低于最小同步数</td><td>拒绝这次写入。客户端重试耗尽后，需要可恢复的补发途径。</td></tr>
+</tbody>
+</table>
+<p>所以 2 是允许写入的下限。把它降到 1 能在仅剩甲时继续写，代价是此时成功的记录可能只在一台机器上。复制确认也不承诺每台机器都对这条记录单独执行过刷盘。</p>
+<p>如果甲故障，控制器优先从 ISR 选出新的 Leader。Kafka 4.1 新建集群默认启用 <a href="https://kafka.apache.org/41/operations/eligible-leader-replicas/">ELR（合格领导副本）</a>。ISR 为空时，控制器还可以考虑它跟踪的、满足安全条件且未被隔离的 ELR 副本。随意让落后的副本接管则可能丢掉已确认的记录。</p>
+
+<h2 id="consumer">积分组重启后该从哪里读？</h2>
+<p>消费者向 Broker 拉取数据，应用通过 <code>poll()</code> 取得一批记录。本地 position 随返回的记录前进。消费组提交位点时，<a href="https://kafka.apache.org/41/implementation/distribution/">组协调器</a>把进度写入内部主题 <code>__consumer_offsets</code>。重启或分区易主后，新的消费者通常从有效的已提交位点恢复。</p>
+<p>接着<a href="./mq-02-concepts.html#offset">第 02 篇的例子</a>，积分组关闭自动提交，分区 1 原先提交的位点是 42。成员 B 一次 poll 读到 42、43、44。此时本地 position 已到 45。把三条记录交给工作线程，42 和 44 成功，43 还在写数据库。先停下来想一想，现在最多可以提交多少？</p>
+<details><summary>展开推演 · 提交 43 和 45，重启后有什么区别？</summary>
+<p><strong>最多安全提交 43。</strong>提交值代表接下来要读的位置。按分区显式提交 43，重启后会重读 43 和 44，已经成功的 44 需要幂等保护。若此刻直接用无参 <code>commitSync()</code> 把整批进度提交到 45，随后 43 失败且进程退出，接手者会跳过 43。</p>
+<p>如果业务要求按序生效，就不该让同一订单的 44 越过 43。可以在分区内串行处理，在分区之间并行。多线程处理时，由消费线程维护每个分区连续处理完成的位置，避免多个线程共享非线程安全的 <a href="https://kafka.apache.org/41/javadoc/org/apache/kafka/clients/consumer/KafkaConsumer.html">KafkaConsumer</a>。</p>
+</details>
+
+<h2 id="rebalance">Rebalance 时，谁来接手未完成的工作？</h2>
+<p>积分组新增成员、原成员离线或主题新增分区，都会引起分配调整。假设分区 1 从成员 B 交给 A，B 仍有一批数据库请求没返回。A 从最近一次提交处开始，B 的旧请求却可能稍后才生效。即使分区已经易主，数据库也不会自动撤销旧请求。</p>
+<p>在 <a href="https://kafka.apache.org/41/operations/consumer-rebalance-protocol/">4.1 的重平衡协议</a>中，Java 客户端默认使用 classic，具体撤销范围取决于分配策略。显式选择 <code>group.protocol=consumer</code> 后，协调器在服务端计算分配，成员增量交接分区，无需全组在同一个同步点等待。两种模式下都要处理好交接中的数据。</p>
+<ul>
+<li>分区即将撤销时，停止派发该分区的新任务，限时收尾，只提交仍有权提交的连续完成位置。已失去所有权时，旧成员不要再强行推进位点。</li>
+<li>若慢查询让两次 poll 的间隔超过 <code>max.poll.interval.ms</code>，动态成员可能失去分区。先查最慢一批的用时，限制数据库调用时间，适当减小 <code>max.poll.records</code>，再评估是否调整轮询期限。单纯调大期限会拖慢卡死成员的接管。</li>
+</ul>
+
+<h2 id="performance">为什么多读一个消费组，磁盘读量可能变化不大？</h2>
+<p>按分区顺序追加有利于操作系统合并写入。生产者把多条记录凑成一批，摊薄请求开销，还能利用相似字段做批量压缩。读取时，追在日志末尾的两个组可能反复命中相同的操作系统页缓存，磁盘负载变化很小，网络发送量却会上升。</p>
+<p>在支持的明文传输路径上，<a href="https://kafka.apache.org/41/design/design/">零拷贝</a>通过 sendfile 等机制减少文件数据在内核和应用之间的复制。Kafka 4.1 开启 TLS 时不走这条 sendfile 路径。回放大量旧记录还可能挤出热数据。比较性能时，应同时观察磁盘读量、网卡流量、CPU 和端到端延迟。</p>
+
+<h2 id="transactions">三种重复，分别由谁处理？</h2>
+<ol>
+<li><strong>同一个发送批次被重试。</strong>Leader 已追加记录，响应却丢了。开启幂等的生产者使用生产者 ID、代次和分区内序列号，让 Broker 识别同一会话中重复的批次。业务代码重新调用一次 send，即便支付单号相同，也可能是全新的记录。参见 <a href="https://kafka.apache.org/41/javadoc/org/apache/kafka/clients/producer/KafkaProducer.html">KafkaProducer 的幂等限制</a>。</li>
+<li><strong>处理结果写回 Kafka 后重启。</strong>如果积分服务只把支付事件变成另一个主题中的积分指令，可以在同一个 Kafka 事务里写指令并通过 <code>sendOffsetsToTransaction</code> 提交输入组位点。事务协调器记录提交或中止决定，相关分区写入事务标记。下游使用 <a href="https://kafka.apache.org/41/configuration/consumer-configs/">read_committed</a>，跳过中止事务的结果。尚未结束的事务还会挡住同分区后续记录的可见性。</li>
+<li><strong>积分已经写入 MySQL，位点还没提交。</strong>Kafka 事务无法回滚这笔积分。若业务规定每笔支付只奖励一次，就对“支付单号、奖励类型”建唯一约束。在同一个数据库事务中先插入积分流水，插入成功才增加余额。重放时核对已有流水一致后再确认处理成功。只有业务事务成功或已确认此前成功，才推进相应位点。</li>
+</ol>
+<p>回到开头。若积分流水缺失、组位点仍是 42，先看这条消息是否可见、消费者有没有卡在重试。若位点已经越过 42，优先查是否提前提交、异常被当成成功或已转入失败处理。通知服务的短信只能证明另一个组走过了自己的流程。</p>
+
+<h2 id="quiz">口述练习 · 改一个条件，结论还成立吗？</h2>
+<details><summary>1．ISR 有三个副本，最小同步数为 2。第三个副本还在 ISR 里但复制很慢，能收到成功确认吗？</summary><p>若使用 acks=all，就要等它跟上或等 ISR 发生变化后重新满足确认条件。它一直没跟上且仍留在 ISR 中，生产者可能超时。超时本身无法证明记录没写入。</p></details>
+<details><summary>2．通知组提交了 43，积分组提交了 42。新增审计组还能从 42 开始读吗？</summary><p>先查保留范围。若记录仍在，可以给审计组分配相应分区后显式定位到 42。新组没有有效位点时，earliest 表示从当前最早可用的位置开始，未必恰好是 42。其他组的提交不会删除记录。</p></details>
+<details><summary>3．怎样证明进程在积分到账后立刻退出，也不会重复奖励？</summary><p>先确保测试组从 42 开始。在数据库提交后、消费位点提交前终止消费者，重启同一个组。应观察到 42 再次被读取，P-42 对应的奖励流水仍只有一条，余额只增加 100 积分，组位点最终越过 42。再让首次数据库事务回滚，确认第二次能正常发放。</p></details>
+<hr>
+<p><a href="./mq-03-reliability.html">← 03 消息可靠性</a> · <a href="./mq-00-guide.html">学习地图</a> · <a href="./mq-05-rocketmq.html">05 RocketMQ 核心原理 →</a></p>

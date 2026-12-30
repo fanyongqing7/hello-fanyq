@@ -1,0 +1,79 @@
+<!--
+title: MySQL 15｜订单系统实战，从最后一件库存到重复支付回调
+date: 2026-12-23
+summary: 推演两个买家抢最后一件商品、支付成功后超时、转账死锁、Redis 回填旧值和 ES 乱序。沿 Spring 事务与 MyBatis 查询找到能够验证的证据。
+tags: [MySQL, 并发控制, 业务幂等, Spring, MyBatis, 数据一致性]
+-->
+<p><a href="./mysql-00-guide.html">复习地图</a> · 第 15 / 15 篇</p>
+<blockquote><p><strong>30 秒回答</strong>　我先列三条必须成立的规则。库存不能扣成负数，同一个请求最多创建一笔订单，同一笔支付只能入账一次。在单库内用条件更新、唯一约束和短事务落实这些规则。跨服务时记录待办与业务状态，用幂等处理、主动查单和对账消化超时与重复。最后用并发、故障和乱序三个反例验证。</p></blockquote>
+
+<h2 id="stock">最后一件商品，两人同时付款前下单</h2>
+<p>假设下单即占库存，订单和库存都在同一 MySQL 8.4 实例的 InnoDB 表中。库存表 <code>inventory</code> 用 <code>sku_id</code> 作主键，<code>available</code> 为非空可用数量。A、B 同时普通查询都可能读到 1。如果各自算出 0 再回写，最终库存看起来正常，却有两张成功订单。</p>
+<p>让调用方在首次请求前生成请求号。服务端先校验身份、商品、正整数数量与限额，采用服务端核定价格。在一个本地事务中按 <code>(user_id, request_id)</code> 唯一键登记订单，再执行下面这条参数化 SQL。它是事务中的一步，需要调用方检查执行结果。</p>
+<pre><code>-- JDBC 按顺序绑定购买数量、SKU 和同一购买数量。示例中分别为 1、42、1。
+-- 在写入时检查最新可用量，禁止先从普通查询取旧值再覆盖库存。
+UPDATE inventory
+SET available = available - ?
+WHERE sku_id = ? AND available &gt;= ?;</code></pre>
+<table>
+<thead><tr><th>次序</th><th>请求 A</th><th>请求 B，使用不同请求号</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>更新成功，持有库存记录的排他锁，尚未提交</td><td>更新同一行，等待 A 释放锁</td></tr>
+<tr><td>2a</td><td>订单明细写入成功，提交</td><td>条件按新值 0 判断，影响 0 行。回滚本次订单，区分无此 SKU 和库存不足</td></tr>
+<tr><td>2b，另一个结局</td><td>明细写入失败，整个事务回滚</td><td>库存恢复为 1，B 可以成功扣减并完成自己的事务</td></tr>
+</tbody>
+</table>
+<p>预期只有影响 <strong>1 行</strong>且整个事务提交才表示下单成功。重复请求若触发指定幂等键冲突，先结束失败事务，再从主库按原键查单并核对请求摘要。参数相同返回已有结果，参数不同拒绝复用。其他唯一键冲突不能一律当成功。需要连失败结果也保持一致时，另行持久化请求状态和终态，明确重试期限。</p>
+<p>只需检查余量时，上述单条更新已足够。若决策依赖先读取的多列，可以用版本号条件和 <code>version = version + 1</code> 做乐观并发控制，冲突后重新读取再决策。也可在同一短事务内先用 <a href="https://dev.mysql.com/doc/refman/8.4/en/innodb-locking-reads.html">SELECT ... FOR UPDATE</a> 悲观锁定。前者在高冲突时会产生大量重试，后者要控制持锁时间。多个 SKU 按稳定顺序处理。</p>
+
+<h2 id="payment">渠道说成功，接口却超时，能再扣一次吗？</h2>
+<p>不能从网络超时推出付款失败。假设订单 42 仅允许一次全额支付，状态从 <code>PENDING</code> 转到 <code>PAID</code>。同一渠道交易 P9 可能先经主动查单确认，随后又收到三次回调。让两条路径进入同一个入账流程。</p>
+<ol>
+<li><strong>确认事件归属。</strong>按渠道协议核验回调，匹配商户、订单、金额、币种和成功状态。异常信息隔离核查。支付发起超时先用原商户请求号查单，避免换号重复扣款。</li>
+<li><strong>在一个短事务内登记。</strong>按渠道、商户和渠道交易号设置唯一约束。写支付流水，按订单号与期望状态条件推进订单，检查恰好更新一行，再写待发送事件，一起提交。提交成功才能按约定向渠道确认本地处理完成。</li>
+<li><strong>分类处理冲突。</strong>同一 P9 已入账且内容一致，返回原成功结果。不同流水 P10 也收到了钱，或者订单已取消，状态更新会失败。回滚不完整的正常入账流程，另行可靠登记异常收款并安排查证、退款或人工处理，确保记录可恢复后再确认接收。数据库回滚不会撤销渠道扣款。</li>
+<li><strong>领取后续任务。</strong>后台从<a href="https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/transactional-outbox.html">本地消息表</a>重试发送。消费者按订单和履约动作去重，把去重记录与本地结果一并写入。若发货还需调用外部仓储，继续使用稳定的履约单号、查单和对账，防止重发。</li>
+</ol>
+<p><strong>故障演练。</strong>假设提交后、返回回调响应前进程退出。重复投递同一 P9 三次，核对成功流水数为 1、订单仅推进一次、发货单只有一张。再换 P10，预期出现有来源可查的异常记录，不能生成第二张发货单。</p>
+
+<h2 id="transfer">A 转 B 30 元，B 同时转 A 20 元</h2>
+<p>假设同库、同币种、无手续费，A 有 100 元，B 有 50 元。两个请求分别先锁付款方会形成相反的加锁顺序。先验证转账权限、账户状态、金额精度和正值，禁止自己转给自己。按唯一转账单号登记请求，<strong>无论方向都按账户 ID 从小到大逐个锁定两行</strong>，确认账户存在、币种和状态仍符合要求。</p>
+<p>扣款使用余额足够的条件更新，检查影响行数。收款入账、借贷两条流水和转账状态一起提交，任一步失败都回滚整笔。两笔都成功后 A 为 90、B 为 60，余额总和为 150，每个转账单的两条流水之和为 0。只查总和不能发现同一笔被转了两次，还要核对每个转账单的执行次数。</p>
+<p>固定加锁顺序可降低死锁概率，其他索引和资源仍会引起竞争。按 <a href="https://dev.mysql.com/doc/refman/8.4/en/innodb-error-handling.html">InnoDB 错误处理规则</a>，死锁受害者的事务会整体回滚，锁等待超时默认只回滚当前语句。业务处理要明确结束整个失败事务，在新事务中用原请求号有限退避重试。若连接断在提交时，先查最终结果。跨库转账需要另外设计<a href="./mysql-12-sharding.html#transaction">跨库事务或预留与确认流程</a>。</p>
+
+<h2 id="projections">MySQL 已支付，Redis 和 Elasticsearch 仍显示待支付</h2>
+<p>假设订单有单调递增的业务版本。v7 为待支付，v8 为已支付。支付决策读权威库，列表允许短暂旧值。先区分两个故障窗口。</p>
+<table>
+<thead><tr><th>系统</th><th>一种可复现的错序</th><th>怎样处理与验证</th></tr></thead>
+<tbody>
+<tr><td>Redis</td><td>A 缓存未命中，读出 v7 后停顿。B 提交 v8 并删缓存。A 恢复，把 v7 填回空键</td><td>在数据库提交后失效缓存，用持久化事件或 CDC 补发失败的删除。为迟到回填保留独立的版本下限，原子检查后再写入，设置过期时间。版本下限也可能延迟或丢失，关键查询仍要回主库</td></tr>
+<tr><td>Elasticsearch</td><td>v8 先到，积压的 v7 随后重放。直接按 ID 覆盖会退回待支付</td><td>文档 ID 固定为订单号。用<a href="https://www.elastic.co/docs/api/elasticsearch/operation/operation-index">外部版本控制</a>仅接受更高版本的完整快照，核实版本冲突原因。删除时保留足够久的带版本删除标记，防止旧事件复活数据</td></tr>
+</tbody>
+</table>
+<p>验证时倒序投递 v8、v7、v8，搜索最终仍应显示 v8。再模拟删除事件和迟到重试。持续监控最老未处理事件、失败明细、版本差和对账差异。仅有延迟双删或 TTL 不能保证强一致。若不同事件只包含局部字段，跳过较旧事件可能丢字段，需要按序合并或重新读取完整快照。</p>
+
+<h2 id="scale">一亿订单与一个爆款 SKU，分别怎么提速？</h2>
+<p>先分开测读写。订单历史页按用户、时间和 ID 建联合索引，改用稳定游标翻页，核对执行计划、扫描行数和 p99。低频已完结订单可<a href="./mysql-13-design.html#archive">归档</a>，报表移出主库。写入、维护或恢复仍超预算，再结合<a href="./mysql-12-sharding.html#migration">逻辑桶迁移</a>做分片扩容。</p>
+<p>爆款的瓶颈可能只有一条库存记录。假设同一行从取得锁到提交平均 10 毫秒，串行占锁部分理论上每秒约完成 100 笔，还没算其他开销。把远程调用移出事务，入口限流、合并重复请求，观察锁等待和成交率。确需分散更新时，可拆成多个有限配额，所有配额之和不超过库存，补齐调拨、取消释放和对账。排队成功只表示请求已接收。</p>
+
+<h2 id="java">沿 Java 调用链检查事务与查询次数</h2>
+<table>
+<thead><tr><th>现象</th><th>可验证的原因</th><th>改法与回归动作</th></tr></thead>
+<tbody>
+<tr><td>订单已写入，明细失败却没回滚</td><td>检查是否经过 <a href="https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/annotations.html">Spring 事务代理</a>。默认代理模式下类内自调用绕过新的事务拦截。还要检查数据源、事务管理器、跨线程和异常是否被捕获</td><td>把边界放在由代理调用的服务入口，确保 Mapper 使用同一事务资源。按<a href="https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/rolling-back.html">回滚规则</a>处理异常，默认 RuntimeException 和 Error 触发回滚，受检异常按需明确配置。让明细故意失败，另连数据库确认无残留</td></tr>
+<tr><td>外层事务还未结束，所有内层日志请求都超时</td><td>同一事务管理器下 REQUIRED 通常加入现有事务，<a href="https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/tx-propagation.html">REQUIRES_NEW</a> 会开启独立事务。20 个外层各持一个连接，池中只有 20 个，内层全部等新连接</td><td>检查池的 active、pending 和线程栈。明确日志是否必须独立提交，减少嵌套、限制并发、核算连接预算。内层若依赖外层持有的锁，只扩池也无效</td></tr>
+<tr><td>查询 20 张订单却执行 21 条 SQL</td><td>MyBatis 一次查列表，再按每个订单分别加载明细，形成 N+1</td><td>先分页查 20 个订单，再按这批 ID 一次查明细并分组，空页跳过第二次查询。核对 SQL 次数、父订单数与明细总量。直接对一对多 JOIN 做 LIMIT 可能截断子项</td></tr>
+<tr><td>列表支持动态排序</td><td><a href="https://mybatis.org/mybatis-3/sqlmap-xml.html">MyBatis 参数绑定</a>中 <code>#{}</code> 用于值，<code>${}</code> 是文本替换，列名无法用普通值占位符指定</td><td>将外部排序选项映射到服务端固定列和方向，拒绝未知选项。租户、用户及金额等条件一律绑定参数，测试空条件与非法字段</td></tr>
+</tbody>
+</table>
+<p>大事务要按业务边界拆分。外部通知可以随订单记录待办，提交后异步发送。订单和必须同时成功的库存变更仍放在一起。批量归档可独立分批提交并记录进度，但同一笔转账的扣款和入账不能这样拆。</p>
+
+<h2 id="quiz">模拟追问 · 把故障放在提交前后</h2>
+<details><summary>库存初值 10，同一请求重试三次，最终库存为 7。条件更新失效了吗？</summary><p>余量条件只能防止负库存，无法识别重复请求。检查幂等键是否稳定、是否在扣减前登记，以及写订单失败时库存有没有一起回滚。</p></details>
+<details><summary>订单创建成功，回调响应途中断网，为什么不能简单重跑整个方法？</summary><p>服务端可能已经提交。先用原请求键核对状态和业务内容，返回已提交结果或继续处理未完成步骤。对外调用也需要独立的防重凭证。</p></details>
+<details><summary>Redis 删除已经重试成功，为什么用户仍然读到旧数据？</summary><p>检查迟到回填、回源副本延迟、旧 RR 快照以及页面是否走了 ES。用订单版本与各环节时间线判断旧值来自何处。删除成功只能证明执行删除的那个时刻。</p></details>
+<details><summary>类内调用标了 REQUIRES_NEW 的方法，外层回滚后内层数据也没了，怎么解释？</summary><p>默认代理模式下，自调用没有再次经过代理，新的传播设置没有生效，内层写入仍可能参加外层事务。通过独立代理调用后验证内外提交结果，再评估连接数和锁依赖。</p></details>
+<details><summary>怎么证明并发测试真的测到了库存竞争？</summary><p>用两个真实连接同步到达更新步骤，让其中一个暂时持锁，观察另一个等待，再分别演练提交和回滚。分别核对成功订单数、库存差、扣减流水与重复请求结果。用不同请求号测争抢，用相同请求号测幂等。</p></details>
+<p>回到原题 · <a href="./study-138-design.html#q-819">接口幂等</a> · <a href="./study-126-cache.html#q-773">旧值回填</a> · <a href="./study-116-mysql.html#q-730">ES 删除与顺序</a> · <a href="./study-234-spring.html#q-1409">连接池耗尽</a> · <a href="./study-155-mybatis.html#q-904">N+1 查询</a></p>
+<hr>
+<p><a href="./mysql-14-sql.html">← 14 SQL 手写题</a> · <a href="./mysql-00-guide.html">复习地图</a> · <a href="./mysql-mock.html">模拟面试 →</a></p>

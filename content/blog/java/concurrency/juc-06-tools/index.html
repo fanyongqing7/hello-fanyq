@@ -1,0 +1,131 @@
+<!--
+title: JUC 06｜CountDownLatch、CyclicBarrier 和 Semaphore 怎么选？
+date: 2026-12-23
+summary: 等待一组任务结束、多个线程分轮会合、限制同时进入的线程数，各该用什么？分别看三种同步器的用法、计数原理和超时后果。
+tags: [Java, JUC, CountDownLatch, CyclicBarrier, Semaphore]
+-->
+
+<p><a href="./juc-00-guide.html">JUC 学习地图</a> · 第 06 / 12 篇</p>
+<h2 id="model">三种同步工具分别解决什么问题？</h2>
+<p>同步工具让线程在指定条件满足后继续运行。选型时先问一句，<strong>当前线程在等什么？</strong></p>
+<ul>
+<li><strong>等若干件事完成</strong>，用 CountDownLatch（倒计时闩锁）。所有事件报告完毕，等待者就可以继续。</li>
+<li><strong>等同一组线程到齐</strong>，用 CyclicBarrier（循环屏障）。每个参与者都在同一位置等待，凑齐后一起进入下一轮。</li>
+<li><strong>等可用名额</strong>，用 Semaphore（信号量）。有空闲许可才能进入，结束后把许可还给其他线程。</li>
+</ul>
+<p>最容易混淆的是前两种。闩锁允许一个只负责等待的线程观察结果。屏障要求等待者也参与本轮会合。</p>
+
+<h2 id="latch">CountDownLatch 怎么等一组任务结束？</h2>
+<p>创建一个 <code>CountDownLatch(2)</code>，把同一个对象交给两个任务。每个任务结束时各调用一次 <code>countDown()</code>，主线程用 <code>await()</code> 等计数从 2 降到 0。计数归零后闩锁一直开放，下一批任务需要新的闩锁。</p>
+<p><strong>工作线程</strong>只负责执行自己的任务，并对共享的 <code>done</code> 倒数一次。</p>
+<pre><code>// 每个工作线程执行自己的 task，失败时仍要通知主线程。
+try {
+    // 任务异常向外传播，由调用方收集并处理。
+    task.run();
+} finally {
+    // 无论成功还是失败，每个已执行的任务只报告一次结束。
+    done.countDown();
+}</code></pre>
+<p><strong>主线程</strong>在提交两个任务后开始等待。若收到中断，示例将异常交给上层处理。</p>
+<pre><code>// 限时等待两个结束事件，超时不能当作已完成。
+if (!done.await(5, TimeUnit.SECONDS)) {
+    throw new TimeoutException("仍有任务没有报告结束");
+}</code></pre>
+<p><strong>计数器只认识倒数次数，无法识别任务身份或执行结果。</strong>一个线程连调两次也会让闩锁开放。</p>
+<p>如果把倒数放在任务最外层的 finally，计数归零通常只代表任务都走到了退出路径。要知道哪些任务成功，仍需读取结果或异常。一个提交时就被拒绝的任务甚至不会进入 finally，初始化计数时必须考虑这个分支。</p>
+
+<h2 id="barrier">CyclicBarrier 怎么让线程分轮会合？</h2>
+<p>两个线程共用 <code>CyclicBarrier(2)</code>，每个线程都调用 <code>await()</code>。先到者等待，最后一人到达时触发本轮放行。只要本轮正常结束，下一轮可以直接复用同一个屏障。</p>
+<pre><code>// 两个参与线程分别执行以下循环，barrier 指向同一个双人屏障。
+for (int round = 0; round &lt; 2; round++) {
+    // 当前线程完成本轮计算后才到达屏障。
+    compute(round);
+    // 对方也完成后才能继续。超时、中断或屏障破损都要退出本次循环。
+    barrier.await(5, TimeUnit.SECONDS);
+}</code></pre>
+<p><code>compute</code> 代表当前线程的计算，外围方法将等待异常交给协调者处理。如果两人到齐后还要先汇总，再允许任一人继续，可以给构造器传入一个 Runnable 作为屏障动作。最后到达的线程负责执行它，其他线程要等动作结束才能离开。</p>
+<p>这里的 2 是<strong>每轮需要到达的参与者数</strong>。不能让一个线程顺序调用两次 await 凑数，它会在第一次调用时停下来。</p>
+
+<h2 id="semaphore">Semaphore 怎么限制并发数？</h2>
+<p>创建一个 <code>Semaphore(2)</code>，所有线程共享它。如果每个线程进入前申请一份许可，离开时归还一份，那么同时处于受限范围内的线程最多有两个。</p>
+<pre><code>// 只在成功获取一份许可时进入受限区域。100 毫秒内拿不到就返回。
+if (!permits.tryAcquire(100, TimeUnit.MILLISECONDS)) {
+    return false;
+}
+try {
+    // 受限操作在持有两份许可期间完成，异常照常交给上层。
+    task.run();
+    return true;
+} finally {
+    // 配对归还这一份许可，申请失败时不会走到这里。
+    permits.release();
+}</code></pre>
+<p>片段假设 <code>task.run()</code> 是同步操作，外围方法允许传播中断。如果 run 只是发起异步操作，返回时真正的工作还没结束，过早 release 会让实际并发数突破目标。</p>
+<p>还可以调用 <code>tryAcquire(2, 100, TimeUnit.MILLISECONDS)</code> 一次申请两份许可，此时只允许一个线程进入，结束时要调用 <code>release(2)</code>。<strong>申请失败时不能归还。申请成功后，归还数量要与申请数量一致。</strong>信号量不会检查调用 release 的线程是否曾经申请过许可。</p>
+
+<h2 id="internals">底层原理如何解释三种行为？</h2>
+<table>
+<thead><tr><th>同步器</th><th>数字 2 的含义</th><th>继续执行的条件</th><th>下一次调用</th></tr></thead>
+<tbody>
+<tr><td>CountDownLatch</td><td>剩余两个事件</td><td>计数归零</td><td>开放后始终通过</td></tr>
+<tr><td>CyclicBarrier</td><td>每轮两方会合</td><td>到齐且屏障动作成功</td><td>正常时自动换代</td></tr>
+<tr><td>Semaphore</td><td>初始两份许可</td><td>可用数量满足本次申请</td><td>取决于剩余许可</td></tr>
+</tbody>
+</table>
+<p>在 OpenJDK 17 中，闩锁和信号量都用抽象队列同步器（AQS）管理一个整数状态和等待队列。屏障还要区分每轮参与者，采用了锁、条件队列和轮次对象。下面按需展开源码路径。</p>
+<details><summary>CountDownLatch 为什么只在最后一次递减时放行？</summary>
+<p>在 <a href="https://github.com/openjdk/jdk17u/blob/jdk-17.0.13%2B11/src/java.base/share/classes/java/util/concurrent/CountDownLatch.java">OpenJDK 17 的 CountDownLatch.Sync</a> 中，AQS 的 <code>state</code> 表示剩余次数。<code>tryAcquireShared</code> 只判断它是否为 0，归零返回 1，否则返回 −1。等待通过时不会消费计数，因此可以有任意多个观察者。</p>
+<p><code>countDown → releaseShared → tryReleaseShared</code> 这条路径先读计数。已为 0 就返回 false。否则 CAS 减一，冲突时重读重试。只有成功完成 <code>1 → 0</code> 的线程才返回 true，触发共享模式下对等待者的放行。这里的布尔值表达是否需要推进等待队列，所以 <code>2 → 1</code> 虽然修改了状态，也会返回 false。</p>
+</details>
+<details><summary>CyclicBarrier 为什么要记录 generation？</summary>
+<p>假设 T1 在第一轮等待，T2 最后到达，完成屏障动作并唤醒 T1。T1 暂时没抢到锁，T2 却已经开始第二轮。若只看此刻的 count，T1 会把第二轮“还有人未到”误认成第一轮尚未结束。</p>
+<p>打开 <a href="https://github.com/openjdk/jdk17u/blob/jdk-17.0.13%2B11/src/java.base/share/classes/java/util/concurrent/CyclicBarrier.java">CyclicBarrier.dowait</a>。它用一把 ReentrantLock、一个 Condition 和代表本轮的 Generation 管理会合。线程进入时保存本轮对象，递减 count，把结果作为到达序号。最后一人的序号为 0，由它执行可选的屏障动作。</p>
+<p>成功路径走 <code>nextGeneration</code>，在持锁时唤醒同伴、重置计数并更换轮次对象。旧线程拿回锁，先检查旧轮是否破损，再通过轮次对象已经变化判断自己可以返回。失败路径走 <code>breakBarrier</code>，给旧轮打上 broken 标记并唤醒同伴。只重置一个整数无法表达这两种不同结果。</p>
+</details>
+<details><summary>Semaphore 为什么可以释放超过初始数量的许可？</summary>
+<p><a href="https://github.com/openjdk/jdk17u/blob/jdk-17.0.13%2B11/src/java.base/share/classes/java/util/concurrent/Semaphore.java">Semaphore.Sync</a> 同样复用 AQS 的共享模式，但 state 代表可用许可。<code>nonfairTryAcquireShared</code> 计算剩余量，若不足就返回负值，否则 CAS 提交新数量。返回 0 表示本次申请成功并恰好耗尽许可。公平实现还会先检查是否已有排队前驱。</p>
+<p><code>tryReleaseShared</code> 做加法并检查整数上溢。它没有记录哪个线程申请过，也没有把构造器参数保存为不可突破的最大值。这让跨线程交接成为可能，也要求调用者自己维护取还平衡。</p>
+</details>
+
+<h2 id="failure">超时或中断会影响其他等待者吗？</h2>
+<table>
+<thead><tr><th>触发条件</th><th>当前调用者</th><th>其他线程</th></tr></thead>
+<tbody>
+<tr><td>闩锁限时等待超时</td><td>返回 false</td><td>仍按原计数等待</td></tr>
+<tr><td>屏障本轮等待超时</td><td>抛 TimeoutException</td><td>同轮等待者通常收到 BrokenBarrierException</td></tr>
+<tr><td>屏障动作抛运行时异常</td><td>最后到达者收到原异常</td><td>本轮破损，同伴异常退出</td></tr>
+<tr><td>信号量限时申请超时</td><td>返回 false，不扣许可</td><td>其他申请者仍可继续争取</td></tr>
+</tbody>
+</table>
+<p>屏障中断还有时序差异。若线程在当前活动轮次内因中断退出等待，通常会破坏本轮。若轮次已正常推进才发现中断，OpenJDK 的实现可能恢复中断标志并按上一轮成功返回。并发发生多个中断时，同伴也可能收到自己的 InterruptedException。</p>
+<p>一个参与者在调用 await <strong>之前</strong>就抛错，屏障无法自动感知它缺席。应为其余参与者设置限时等待，同时通过任务结果通知协调者取消、回收旧任务。此时盲目 reset 可能让迟到的旧线程混进新一轮。</p>
+<h3 id="selection">为什么参与数设置正确也可能无法会合？</h3>
+<p>用单线程执行器顺序提交两个都要到达双人屏障的任务，第一个任务把唯一的工作线程占住，第二个任务无法运行。类似地，先获取唯一的许可，再持有许可等两方会合，也会堵住另一方。画出依赖关系，检查是否把别人必须使用的资源带入了等待区。</p>
+<p>如果每轮参与者可能增减，可考虑 <a href="https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/concurrent/Phaser.html">Phaser</a> 的注册和注销。只需两个线程互换对象时可以用 <a href="https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/concurrent/Exchanger.html">Exchanger</a>。另外，信号量许可可在一秒内反复使用。限制同时进入的线程数，无法直接限制每秒通过的总次数。</p>
+<h3 id="visibility">成功等待能保证哪些写入可见？</h3>
+<ul>
+<li><a href="https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/concurrent/CountDownLatch.html">CountDownLatch</a> 在归零前，各次 countDown 之前的动作先行发生于另一线程成功通过相应 await 之后的动作。等待超时返回 false 时，不能套用这条成功路径。</li>
+<li><a href="https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/concurrent/CyclicBarrier.html">CyclicBarrier</a> 使用屏障动作时，参与者 await 前的动作先行发生于屏障动作，屏障动作又先行发生于其他参与者成功通过相应 await 后的动作。</li>
+<li><a href="https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/concurrent/Semaphore.html">Semaphore</a> 的 release 前的动作先行发生于另一线程成功 acquire 后的动作。多份许可允许多个线程同时执行，并没有给临界区提供完整互斥。</li>
+</ul>
+<p>例如两个线程分别填写数组中互不重叠的位置，再倒数通知主线程。主线程成功通过闩锁后可以读取结果。若两人同时对同一个普通 int 做自增，最后的等待只保证前面的操作已完成，无法补回丢失的那次更新。</p>
+
+<h2 id="experiment">实验 · 三种同步器的等待时间都设为零</h2>
+<p>下载 <a href="./files/SyncProbe.java" download="SyncProbe.java">SyncProbe.java</a>，在文件所在目录用 JDK 17 运行。假定当前线程没有被中断，且三个操作的通过条件都尚未满足。先猜哪一个操作会影响其他线程下一次调用的结果。</p>
+<pre><code>java SyncProbe.java</code></pre>
+<a href="./images/sync-states.svg" target="_blank" rel="noopener"><img src="./images/sync-states.svg" alt="等待预算为零时，闩锁返回 false 且计数不变，屏障超时会破坏本轮，信号量申请失败不消耗许可。倒数、重置、释放的后续作用各不相同。"></a>
+<pre><code>latch: first=false, afterCountDown=true
+barrier: timeout -&gt; broken, afterReset=2
+semaphore: restored=1, extraRelease=2</code></pre>
+<p>第一行保留了闩锁归零前后的两个结果。第二行先让单个线程到达双人屏障，观察本次超时以及下一次的破损异常，确认旧参与者已退出后再重置。之后 T1、T2 连续会合两轮。第三行故意多释放一次，证明信号量的初始许可数并不会自动成为上限。</p>
+
+<h2 id="quiz">同步工具常见追问</h2>
+<blockquote><p><strong>30 秒回答</strong> CountDownLatch 等若干次倒数，归零后一直开放。CyclicBarrier 要求一组线程在同一轮会合，成功后自动进入下一轮，超时可能破坏整轮。Semaphore 管理可用许可，申请成功才消耗，释放时增加。前两者分别回答“事件都发生了吗”和“本轮都到齐了吗”，第三个回答“还有多少线程可以进入”。</p></blockquote>
+<details><summary>追问 1 · 屏障等待时间为零，是否一定超时？</summary><p>不一定。若本轮完好、线程未被中断且当前线程恰好最后到达，它会执行屏障动作并完成本轮，不需要等待其他参与者。即使屏障动作执行较久，零等待也不负责中断这段动作。</p></details>
+<details><summary>追问 2 · await 返回 0 后再汇总，和构造器传入屏障动作一样吗？</summary><p>两者都能选中最后到达者，但执行时机不同。返回后才汇总时，同伴可能已经进入下一阶段。若要求所有参与者必须等汇总结束，需使用屏障动作或另设同步步骤。</p></details>
+<details><summary>追问 3 · Semaphore(1) 能直接替换 ReentrantLock 吗？</summary><p>信号量没有持有线程和重入深度，同一线程再次申请也可能被自己挡住，其他线程还能调用 release。需要所有权、可重入和条件等待时，应使用相应的锁。</p></details>
+<details><summary>追问 4 · 公平信号量已有一份许可，为什么只申请一份的线程仍可能等？</summary><p>若队首正在申请两份，公平策略会阻止后来的小请求越过它，出现队首阻塞。无参 tryAcquire 可以绕过公平策略。使用时要权衡吞吐与大请求长时间拿不到许可的风险。</p></details>
+<details><summary>追问 5 · 一个任务重复 countDown，另一个还没结束，闩锁会提前开放吗？</summary><p>会。它只核算调用次数，不识别任务身份。应把每份任务的结束通知集中到唯一出口，对拒绝或取消而未进入执行体的任务另行协调，避免多报或漏报。</p></details>
+<p>延伸练习 <a href="./study-016-concurrency.html#q-187">闩锁与屏障的区别</a>。</p>
+<hr>
+<p><a href="./juc-05-locks.html">← 05 显式锁与条件</a> · <a href="./juc-00-guide.html">学习地图</a> · <a href="./juc-07-collections.html">07 并发容器 →</a></p>

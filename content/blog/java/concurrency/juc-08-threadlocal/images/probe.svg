@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="534" viewBox="0 0 720 534" role="img" aria-labelledby="title detail">
+  <title id="title">ThreadLocalMap 清理过期键时为什么要重新放置后面的条目</title>
+  <desc id="detail">X 和 Y 的起始位置都是 5，Y 因冲突存到 6。X 的弱键清空时值 A 仍被条目引用。清理 5 号槽时需要把 Y 搬到 5，否则会在空槽提前停止查找。</desc>
+  <defs><marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#647686"/></marker></defs>
+  <rect width="720" height="534" rx="22" fill="#fffaf1"/>
+  <g font-family="system-ui, sans-serif" font-size="22" fill="#183153">
+    <text x="26" y="43" font-weight="bold" font-size="26">线性探测中，空槽是查找的终点</text>
+    <text x="26" y="83">T1 的表中，X 与 Y 的起始下标都为 5。</text>
+    <!-- 使用相同的列位置表示同一张表的三个时刻。第 7 格始终是本次扫描的停止位置。 -->
+    <g text-anchor="middle" font-size="21">
+      <text x="279" y="130">槽 5</text><text x="442" y="130">槽 6</text><text x="605" y="130">槽 7</text>
+      <g fill="#e6edf1">
+        <rect x="207" y="149" width="144" height="56" rx="10"/><rect x="533" y="149" width="144" height="56" rx="10"/>
+        <rect x="533" y="246" width="144" height="56" rx="10"/>
+        <rect x="370" y="352" width="144" height="56" rx="10"/><rect x="533" y="352" width="144" height="56" rx="10"/>
+      </g>
+      <g fill="#cdeee5">
+        <rect x="370" y="149" width="144" height="56" rx="10"/><rect x="370" y="246" width="144" height="56" rx="10"/>
+        <rect x="207" y="352" width="144" height="56" rx="10"/>
+      </g>
+      <rect x="207" y="246" width="144" height="56" rx="10" fill="#ffe1cb"/>
+      <text x="279" y="185">X → A</text><text x="442" y="185">Y → B</text><text x="605" y="185">空</text>
+      <text x="279" y="282" fill="#a43916">null → A</text><text x="442" y="282">Y → B</text><text x="605" y="282">空</text>
+      <text x="279" y="388">Y → B</text><text x="442" y="388">空</text><text x="605" y="388">空</text>
+    </g>
+    <text x="26" y="185">① 冲突后顺延</text><text x="26" y="282">② X 被回收</text><text x="26" y="388">③ 清理并重排</text>
+    <g stroke="#647686" stroke-width="2.5" fill="none" marker-end="url(#tip)">
+      <path d="M279 205V241"/><path d="M442 302V325H279V347"/>
+    </g>
+    <path d="M26 433H694" stroke="#d9d3c9" stroke-width="2"/>
+    <text x="26" y="472" fill="#a43916">键已清空时，Entry 还强引用 A，槽 5 仍被占用。</text>
+    <text x="26" y="510" fill="#087f74">移除旧条目后将 Y 归位，下一次从槽 5 就能找到它。</text>
+  </g>
+</svg>

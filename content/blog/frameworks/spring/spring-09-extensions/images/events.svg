@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="523" viewBox="0 0 720 523" role="img" aria-labelledby="title detail">
+  <title id="title">事务阶段和执行线程是两个独立维度</title>
+  <desc id="detail">普通监听器在发布时执行。默认设置下，提交监听器只处理提交的 A，回滚监听器只处理回滚的 B，事务外的 C 两者都不处理。工作线程不会自动继承事务。</desc>
+  <rect width="720" height="523" rx="22" fill="#fffaf1"/>
+  <g font-family="system-ui, sans-serif" font-size="21" fill="#183153">
+    <text x="27" y="46" font-weight="bold" font-size="26">先问何时触发，再问谁来执行</text>
+    <text x="27" y="88">① 默认同步广播，事务监听器未开启回退</text>
+    <!-- 对齐每一笔订单的三个监听器，灰色格子明确标出没有发生的动作。 -->
+    <g text-anchor="middle">
+      <text x="244" y="135">发布时</text>
+      <text x="424" y="135">提交后</text>
+      <text x="604" y="135">回滚后</text>
+      <g fill="#cdeee5">
+        <rect x="160" y="151" width="168" height="48" rx="9"/>
+        <rect x="160" y="211" width="168" height="48" rx="9"/>
+        <rect x="160" y="271" width="168" height="48" rx="9"/>
+        <rect x="340" y="151" width="168" height="48" rx="9"/>
+      </g>
+      <g fill="#e6edf1">
+        <rect x="520" y="151" width="168" height="48" rx="9"/>
+        <rect x="340" y="211" width="168" height="48" rx="9"/>
+        <rect x="340" y="271" width="168" height="48" rx="9"/>
+        <rect x="520" y="271" width="168" height="48" rx="9"/>
+      </g>
+      <rect x="520" y="211" width="168" height="48" rx="9" fill="#ffe1cb"/>
+      <text x="244" y="182">now-A</text><text x="424" y="182">commit-A</text><text x="604" y="182">跳过</text>
+      <text x="244" y="242">now-B</text><text x="424" y="242">跳过</text><text x="604" y="242" fill="#a43916">rollback-B</text>
+      <text x="244" y="302">now-C</text><text x="424" y="302">跳过</text><text x="604" y="302">跳过</text>
+    </g>
+    <text x="27" y="182">A　提交</text><text x="27" y="242">B　回滚</text><text x="27" y="302">C　事务外</text>
+    <path d="M27 346H693" stroke="#d9d3c9" stroke-width="2"/>
+    <text x="27" y="386">② A 提交前单独发起异步探测</text>
+    <rect x="27" y="411" width="265" height="50" rx="9" fill="#cdeee5"/>
+    <rect x="405" y="411" width="288" height="50" rx="9" fill="#e6edf1"/>
+    <text x="50" y="443">调用线程　事务开启</text>
+    <text x="315" y="443">提交 →</text>
+    <text x="428" y="443">工作线程　没有事务</text>
+    <text x="27" y="496">任务何时真正开始，取决于执行器的调度。</text>
+  </g>
+</svg>

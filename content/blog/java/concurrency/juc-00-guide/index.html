@@ -1,0 +1,69 @@
+<!--
+title: JUC 学习地图｜Java 并发核心知识点与源码索引
+date: 2026-12-23
+summary: 按知识点查阅 Java 并发的 12 个独立专题。可直接定位 synchronized 锁升级、JMM 可见性、线程池执行流程、AQS 等原理和版本差异，附插图、实验与自测。
+tags: [Java, JUC, 并发编程, 学习路线]
+-->
+<p>JUC 通常指 <code>java.util.concurrent</code> 及其子包。这里也包括理解这些工具所需的线程、内存模型和内置锁。每篇可以独立阅读，点专题名看完整讲解，点下方的知识点直达对应小节。</p>
+
+<h2 id="calendar">按知识点查阅</h2>
+<h3 id="correctness">线程、内存模型与内置锁</h3>
+<table>
+<thead><tr><th>专题与核心知识点</th><th>自测</th></tr></thead>
+<tbody>
+<tr><td><a href="./juc-01-threads.html"><strong>01 线程状态与中断</strong></a><br><a href="./juc-01-threads.html#states">六种状态</a> · <a href="./juc-01-threads.html#join">join 的可见性</a> · <a href="./juc-01-threads.html#interrupt">中断语义</a></td><td><a href="./juc-01-threads.html#experiment">实验</a><br><a href="./juc-01-threads.html#quiz">追问</a></td></tr>
+<tr><td><a href="./juc-02-jmm.html"><strong>02 JMM 与 volatile</strong></a><br><a href="./juc-02-jmm.html#properties">原子性、可见性、有序性</a> · <a href="./juc-02-jmm.html#happens-before">happens-before</a> · <a href="./juc-02-jmm.html#dcl">双重检查锁</a></td><td><a href="./juc-02-jmm.html#experiment">实验</a><br><a href="./juc-02-jmm.html#quiz">追问</a></td></tr>
+<tr><td><a href="./juc-03-synchronized.html"><strong>03 synchronized</strong></a><br><a href="./juc-03-synchronized.html#identity">锁住谁</a> · <a href="./juc-03-synchronized.html#monitor">底层原理</a> · <a href="./juc-03-synchronized.html#versions">JDK 6、7、8</a> · <a href="./juc-03-synchronized.html#lock-upgrade">锁升级</a></td><td><a href="./juc-03-synchronized.html#experiment">实验</a><br><a href="./juc-03-synchronized.html#quiz">追问</a></td></tr>
+</tbody>
+</table>
+
+<h3 id="coordination">原子操作、显式锁与线程协作</h3>
+<table>
+<thead><tr><th>专题与核心知识点</th><th>自测</th></tr></thead>
+<tbody>
+<tr><td><a href="./juc-04-cas.html"><strong>04 CAS 与原子类</strong></a><br><a href="./juc-04-cas.html#retry">CAS 重试</a> · <a href="./juc-04-cas.html#aba">ABA 问题</a> · <a href="./juc-04-cas.html#stripes">LongAdder</a></td><td><a href="./juc-04-cas.html#experiment">实验</a><br><a href="./juc-04-cas.html#quiz">追问</a></td></tr>
+<tr><td><a href="./juc-05-locks.html"><strong>05 ReentrantLock</strong></a><br><a href="./juc-05-locks.html#methods">四种加锁方法</a> · <a href="./juc-05-locks.html#fairness">公平性</a> · <a href="./juc-05-locks.html#condition">Condition</a></td><td><a href="./juc-05-locks.html#experiment">实验</a><br><a href="./juc-05-locks.html#quiz">追问</a></td></tr>
+<tr><td><a href="./juc-06-tools.html"><strong>06 同步工具</strong></a><br><a href="./juc-06-tools.html#latch">CountDownLatch</a> · <a href="./juc-06-tools.html#barrier">CyclicBarrier</a> · <a href="./juc-06-tools.html#semaphore">Semaphore</a></td><td><a href="./juc-06-tools.html#experiment">实验</a><br><a href="./juc-06-tools.html#quiz">追问</a></td></tr>
+</tbody>
+</table>
+
+<h3 id="resources">并发容器、线程隔离与线程池</h3>
+<table>
+<thead><tr><th>专题与核心知识点</th><th>自测</th></tr></thead>
+<tbody>
+<tr><td><a href="./juc-07-collections.html"><strong>07 ConcurrentHashMap</strong></a><br><a href="./juc-07-collections.html#versions">分段锁与桶锁</a> · <a href="./juc-07-collections.html#internals">读写路径</a> · <a href="./juc-07-collections.html#resize">协作扩容</a></td><td><a href="./juc-07-collections.html#experiment">实验</a><br><a href="./juc-07-collections.html#quiz">追问</a></td></tr>
+<tr><td><a href="./juc-08-threadlocal.html"><strong>08 ThreadLocal</strong></a><br><a href="./juc-08-threadlocal.html#binding">值存在哪里</a> · <a href="./juc-08-threadlocal.html#references">内存泄漏</a> · <a href="./juc-08-threadlocal.html#scope">remove 的时机</a></td><td><a href="./juc-08-threadlocal.html#experiment">实验</a><br><a href="./juc-08-threadlocal.html#quiz">追问</a></td></tr>
+<tr><td><a href="./juc-09-pool.html"><strong>09 ThreadPoolExecutor</strong></a><br><a href="./juc-09-pool.html#parameters">七个参数</a> · <a href="./juc-09-pool.html#execute">执行流程</a> · <a href="./juc-09-pool.html#rejection">拒绝策略</a></td><td><a href="./juc-09-pool.html#experiment">实验</a><br><a href="./juc-09-pool.html#quiz">追问</a></td></tr>
+</tbody>
+</table>
+
+<h3 id="diagnosis">异步编程、同步器源码与故障诊断</h3>
+<table>
+<thead><tr><th>专题与核心知识点</th><th>自测</th></tr></thead>
+<tbody>
+<tr><td><a href="./juc-10-async.html"><strong>10 CompletableFuture</strong></a><br><a href="./juc-10-async.html#compose">阶段组合</a> · <a href="./juc-10-async.html#stages">执行线程</a> · <a href="./juc-10-async.html#exceptions">异常处理</a></td><td><a href="./juc-10-async.html#experiment">实验</a><br><a href="./juc-10-async.html#quiz">追问</a></td></tr>
+<tr><td><a href="./juc-11-aqs.html"><strong>11 AQS</strong></a><br><a href="./juc-11-aqs.html#exclusive">独占获取</a> · <a href="./juc-11-aqs.html#release">释放与唤醒</a> · <a href="./juc-11-aqs.html#queue">共享传播</a> · <a href="./juc-11-aqs.html#versions">版本差异</a></td><td><a href="./juc-11-aqs.html#experiment">实验</a><br><a href="./juc-11-aqs.html#quiz">追问</a></td></tr>
+<tr><td><a href="./juc-12-diagnostics.html"><strong>12 死锁、活锁与饥饿</strong></a><br><a href="./juc-12-diagnostics.html#cycle">死锁四条件</a> · <a href="./juc-12-diagnostics.html#read-dump">线程转储</a> · <a href="./juc-12-diagnostics.html#order">死锁预防</a></td><td><a href="./juc-12-diagnostics.html#experiment">实验</a><br><a href="./juc-12-diagnostics.html#quiz">追问</a></td></tr>
+</tbody>
+</table>
+
+<h2 id="map">Java 并发知识地图</h2>
+<a href="./images/route.svg" target="_blank" rel="noopener"><img src="./images/route.svg" alt="Java 并发复习的四组知识点。线程状态与内存语义、原子更新与线程协作、容器与执行器、异步依赖与源码诊断。"></a>
+<p id="lab">每篇附一个可独立运行的 Java 文件。下载后，在文件所在目录使用 JDK 17 运行 <code>java 文件名.java</code>。源码对照会标明具体的 JDK 版本，便于区分 Java 规范的保证和 HotSpot 的实现细节。</p>
+<details><summary id="review">有一个月时间，怎样分配复习进度？</summary>
+<p>第 1–8 天用来理解线程状态、JMM 和 synchronized。第 9–15 天练习 CAS、显式锁与同步工具。第 16–24 天重点看容器、ThreadLocal 和线程池。最后 6 天读异步执行、AQS 和死锁诊断，再重做答错的题。</p>
+</details>
+
+<h2 id="project">五道独立自测题</h2>
+<details><summary>题一 · 两个线程各做一次 volatile int 的 i++，主线程确认两者都终止，结果有哪些？</summary>
+<p>设初值为 0 且没有其他写者。两个线程都先读到 0，再各自写入 1，结果是 1。若后一个读到前一个写入的 1，结果是 2。确认终止让主线程看到已完成的工作，却无法让两个工作线程的读改写互斥。换成 AtomicInteger.incrementAndGet 后，在同一前提下结果为 2。</p></details>
+<details><summary>题二 · ConcurrentHashMap 的值是 LongAdder，为什么最后一次 increment 可能没有计入当前映射？</summary>
+<p>T1 用 computeIfAbsent 取得计数器 X，T2 删除该键并重新绑定 Y，随后 T1 仍能给 X 加一。映射更新与返回后的对象操作之间还有间隙。先问是否允许并发删除，再决定要不要把更新收进同一次 compute，或重新定义统计窗口。</p></details>
+<details><summary>题三 · CallerRunsPolicy 缓解队列压力，为什么还可能改变 ThreadLocal 的可见内容？</summary>
+<p>线程池运行且饱和时，提交线程可能亲自执行任务。若任务把当前线程当作独占的工作线程，在 finally 中一律 remove，就可能删掉调用方已有绑定。应显式传参或按作用域保存、恢复，注意未绑定与绑定 null 的区别。</p></details>
+<details><summary>题四 · 等待一个 Future 超时，能否直接把结果标记为失败后重试？</summary>
+<p>先查超时来自限时 get，还是阶段本身的异常完成。再查执行任务能否响应取消，以及已发生的副作用能否安全重复。即使 CompletableFuture 已经取消，实际计算也可能仍在运行。要把调用者的等待预算与底层计算的生命周期分开处理。</p></details>
+<details><summary>题五 · 多个任务都卡在 park，如何证明存在死锁？</summary>
+<p>先看 park 上方的调用栈。空闲工作线程、等待 Future、竞争 ReentrantLock 都可能出现 park。对独占锁，核对同一份转储中的等待对象和持有对象，画出闭环并确认退出条件。若没有锁环，再查任务之间是否争用同一个已经耗尽的执行器。</p></details>
+<hr>
+<p><a href="./juc-01-threads.html">01 线程状态与中断 →</a>　<a href="./category-interview.html#topic-concurrency">站内并发题库</a>　<a href="./study-021-thread-pool.html#q-208">线程池专项题</a></p>

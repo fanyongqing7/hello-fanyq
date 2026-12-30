@@ -1,0 +1,33 @@
+<!--
+title: MySQL 存储引擎与索引原理
+date: 2026-12-22
+summary: MySQL 支持哪些存储引擎？默认是哪个？插件式架构意味着什么？
+tags: [数据库, MySQL]
+topic: mysql
+-->
+
+<h2 id="q-651">MySQL 支持哪些存储引擎？默认是哪个？插件式架构意味着什么？</h2>
+
+<p><strong>解答：</strong>可用 <code>SHOW ENGINES</code> 查看当前实例支持的引擎与事务能力。MySQL 8.4 默认使用 InnoDB。存储引擎按表选择，检查具体表要看 <code>SHOW CREATE TABLE</code>。插件式架构把 SQL 处理与底层记录存取分开。事务能力并非 InnoDB 独有，MySQL NDB Cluster 的 NDB 也支持事务。参见<a href="https://dev.mysql.com/doc/refman/8.4/en/storage-engines.html">存储引擎手册</a>。</p>
+
+<p><strong>追问：</strong>同一个事务里操作不同引擎的表会有什么问题？</p>
+
+<p><strong>追问解答：</strong>MySQL 一个语句/事务若同时涉及 InnoDB 与非事务引擎如 MyISAM，ROLLBACK 只能撤销支持事务的部分，可能出现一半提交一半回滚；崩溃恢复和复制也复杂。核心业务表应统一事务引擎，并在迁移时检查表 ENGINE，不能以 SQL 写了 BEGIN 就认为所有表原子。</p>
+
+<h2 id="q-652">MyISAM 和 InnoDB 有什么区别？现在还有必要用 MyISAM 吗？</h2>
+
+<p><strong>解答：</strong>InnoDB 支持事务、MVCC、行级锁、外键和崩溃恢复，聚簇索引叶子保存行记录，Buffer Pool 缓存数据页与索引页。MyISAM 常规写入使用表级锁，数据和索引文件分离，键缓存主要存放索引块，缺少事务回滚和 InnoDB 的恢复保证。订单等要求原子提交的表通常选 InnoDB。遗留 MyISAM 表应根据访问模式和迁移成本单独评估。</p>
+
+<p><strong>追问：</strong>为什么&quot;MyISAM 比 InnoDB 快&quot;的说法不可靠？</p>
+
+<p><strong>追问解答：</strong>旧基准可能只测简单只读、无并发或特定缓存命中，忽略 InnoDB 的行锁、MVCC、缓冲池、崩溃恢复与事务能力。不同版本的优化也持续变化。应按目标读写比例、并发、索引和耐久要求压测；即便某微基准快，也不代表适合生产业务。</p>
+
+<h2 id="q-653">索引为什么快？为什么 InnoDB 用 B+ 树而不是哈希或 B 树？</h2>
+
+<p><strong>解答：</strong>B+ 树把大量分隔键与子页指针放在内部页，使树的层数较少。叶子按键排序并相连，适合范围和有序访问。哈希擅长等值查找，无法直接提供同样的键序。B 树内部节点还可能存记录，给定页大小下可容纳的分支数可能更少。树高描述一条路径上的页层数，实际磁盘读取还要看缓存命中、回表与溢出页。见<a href="./mysql-04-indexes.html#height">容量估算</a>。</p>
+
+<p><strong>追问：</strong>既然哈希等值查询是 O(1)，为什么不用自适应哈希索引替代 B+ 树？</p>
+
+<p><strong>追问解答：</strong>自适应哈希索引是 InnoDB 基于热点 B+ 树页自动建立的内存辅助结构，只适合某些等值模式；范围扫描、排序、前缀查询仍需 B+ 树。哈希表还受冲突、内存和维护竞争影响，O(1) 是平均情形。索引选择要匹配查询形状，不能用等值复杂度替代全功能。</p>
+
+<p><a href="./study-000-overview.html">专题目录</a> · <a href="./study-240-references.html">资料来源与版权说明</a></p>

@@ -1,0 +1,74 @@
+<!--
+title: MySQL 11｜主从复制与高可用，订单提交后为什么还查不到？
+date: 2026-12-23
+summary: 跟踪一笔订单从 binlog 到副本的三个时刻。用 GTID 集合区分传输和回放延迟，推演写后读、故障切换、误删恢复与数据核对。
+tags: [MySQL, 主从复制, GTID, 读写分离, 备份恢复]
+-->
+<p><a href="./mysql-00-guide.html">复习地图</a> · 第 11 / 15 篇</p>
+<blockquote><p><strong>30 秒回答</strong>　主库提交、副本收到日志、副本执行完事务，是三个不同的时刻。异步复制允许主库先返回，半同步可以等到指定数量的副本把日志写入磁盘，但查询的副本可能还没执行到这笔订单。订单确认页可以直接读主库，或等目标副本执行指定 GTID 后再建立新快照。切主还要先隔离旧主，核实新主到底保留了哪些已确认的写入。</p></blockquote>
+
+<h2 id="timeline">跟着订单 42 走一遍复制链路</h2>
+<p>设主库 S 和副本 R 开启 GTID、使用行格式 binlog，复制完整的订单库。假设异步复制下出现以下时序，时间只用于推演。</p>
+<table>
+<thead><tr><th>时间</th><th>哪个线程在做什么</th><th>在 R 上新开普通查询</th></tr></thead>
+<tbody>
+<tr><td>0 ms</td><td>S 提交订单 42，变更写入 binlog，调用方收到成功。S 的 Binlog Dump 线程向 R 发送事件。</td><td>可能还查不到</td></tr>
+<tr><td>8 ms</td><td>R 的接收线程（I/O receiver）已将事件写入中继日志 relay log。前面的大事务仍在执行。</td><td>查不到</td></tr>
+<tr><td>40 ms</td><td>R 的协调线程已经分发任务，执行线程（applier worker）应用行变更并提交。</td><td>可读到订单 42，假设没有后续修改或删除</td></tr>
+</tbody>
+</table>
+<p>开启<a href="https://dev.mysql.com/doc/refman/8.4/en/replication-semisync.html">半同步复制</a>后，源端在正常半同步状态下要等到满足确认数才向客户端返回。副本写入 relay log 并刷盘后就能确认。即便 R 在 8 ms 发回确认，仍可能到 40 ms 才可读。等待超时还可能退回异步，需监控当前运行状态和退化次数。只检查“已安装插件”很容易高估保障。</p>
+<p><a href="https://dev.mysql.com/doc/refman/8.4/en/replication-threads.html">并行复制</a>让多个 worker 应用彼此独立的事务。一笔巨大事务通常仍由单个 worker 执行。若一批更新都争用同一行，增加 worker 也无法把这些更新任意重排。</p>
+
+<h2 id="gtid">先判断落后在哪一段，再决定怎么追</h2>
+<p>GTID 是全局事务标识。普通未打标签的写法为 <code>源服务器 UUID:事务序号</code>。例子用 S 代替 UUID。<a href="https://dev.mysql.com/doc/refman/8.4/en/replication-gtids-auto-positioning.html">自动定位</a>让副本在重连时报告已经接收或执行的集合，源端据此发送缺失的事务。若所需日志已被清理，还要从持有该段日志的节点补齐，或重新准备副本。</p>
+<pre><code>-- 在源库记录已执行集合，作为本次对照的截止点。
+SELECT @@GLOBAL.gtid_executed;
+
+-- 另连目标副本，核对正确的复制通道、接收状态、回放状态及最近错误。
+SHOW REPLICA STATUS;
+
+-- 多线程回放出错或停滞时，定位具体工作线程、错误号和当前事务。
+SELECT CHANNEL_NAME, WORKER_ID, SERVICE_STATE, LAST_ERROR_NUMBER,
+       APPLYING_TRANSACTION
+FROM performance_schema.replication_applier_status_by_worker;</code></pre>
+<p>练习假设只有一个源、一个通道，无过滤规则和本地额外写入，副本从事务 1 开始接收。源端截止集合为 <code>S:1-105</code>，副本的 <code>Retrieved_Gtid_Set</code> 为 <code>S:1-103</code>，<code>Executed_Gtid_Set</code> 为 <code>S:1-100</code>。先在纸上列出订单事务 S:102 卡在哪里。</p>
+<table>
+<thead><tr><th>观察结果</th><th>推断</th><th>下一步验证</th></tr></thead>
+<tbody>
+<tr><td>104、105 尚未收到</td><td>源到副本的传输落后</td><td>看 Replica_IO_Running、Last_IO_Error、链路吞吐和源端发送是否停顿</td></tr>
+<tr><td>101–103 已收到，尚未执行完</td><td>订单 S:102 正等回放</td><td>看 Replica_SQL_Running、worker 错误、长事务、锁等待和副本磁盘耗时</td></tr>
+<tr><td>两集合差距持续缩小</td><td>正在追赶</td><td>复测写入速率与应用速率。若每秒新来 800 笔、执行 1,000 笔，2 万笔积压约需 100 秒，前提是事务成本稳定</td></tr>
+</tbody>
+</table>
+<p>真实拓扑可能有多个 UUID、区间空洞、老快照和多个通道。用 <code>GTID_SUBTRACT(A,B)</code> 求 A 中 B 尚未覆盖的事务，区分“已接收或已执行”和“仅已执行”，别只减两个最大序号。跨机器采样存在时间差，要连续观察。<a href="https://dev.mysql.com/doc/refman/8.4/en/show-replica-status.html">Seconds_Behind_Source</a> 为 0 也可能是接收线程落后、执行线程刚好追完现有 relay log。</p>
+
+<h2 id="read-after-write">确认页应该读谁？</h2>
+<ul>
+<li><strong>同一事务。</strong>让读写走主库同一事务连接，才能读到本事务未提交的改动。拆到另一条主库连接也可能看不到。</li>
+<li><strong>提交后跳转。</strong>下单接口可直接返回已确认的订单信息。若必须重查，用主库新事务，避开缓存和早先建立的 RR 快照。普通历史列表可在业务容忍的延迟范围内读健康副本。</li>
+<li><strong>希望仍走副本。</strong>驱动能获取本次提交的 GTID 时，在同一目标副本调用 <a href="https://dev.mysql.com/doc/refman/8.4/en/gtid-functions.html">WAIT_FOR_EXECUTED_GTID_SET</a>。显式传入正数秒的超时时间，返回 0 再开启新的读事务，1 表示超时，错误要单独处理。超时预算耗尽就限流回主或显示处理中，不能把等待失败当成订单不存在。参数 0 会无限等待。</li>
+</ul>
+<p>等待只能确认指定事务在这个节点已经执行。若复制过滤了订单表，或者接下来的查询又被代理转发到另一个副本，等到 GTID 也无法证明页面能看到这行。</p>
+
+<h2 id="failover">切主推演 · 收到成功的 105 能保住吗？</h2>
+<ol>
+<li><strong>先阻止双写。</strong>故障检测只说明探测方联系不上 S。通过可靠的隔离机制切断旧主的写权限或访问路径，排查直连任务和连接池中的旧连接。在不能排除双主的情况下，宁可暂时拒绝写入。</li>
+<li><strong>再选副本。</strong>比较候选节点的事务集合与未回放日志，先保留现场证据。假设 R1 已执行到 103，R2 已执行到 100 但拥有到 105 的完整中继日志。让 R2 补完并验证后，它比 R1 保留得更全。若两者集合互不包含，要查明分叉，不能只按行数或最大编号决定。</li>
+<li><strong>确认能承诺的恢复点。</strong>若所有可用节点都缺少 105，异步模式下已确认的写入仍可能丢失。检查归档日志和业务凭证，按允许的数据损失范围决定是否恢复服务，对未知结果用原请求号查单、对账。</li>
+<li><strong>恢复单一写入口。</strong>更新路由、回收陈旧连接，核对写入和读回，再让其余副本跟随新主。旧主恢复后先比对多余的事务，有分歧先处理或重建，不能直接放回写流量。</li>
+</ol>
+
+<h2 id="recovery">误删订单，复制为什么救不了？</h2>
+<p>先区分三种故障。进程崩溃、磁盘仍完好时先看 InnoDB 日志恢复。主机不可用时考虑切换副本。逻辑误删要找回更早的数据版本，依靠独立保存的备份与连续的增量日志。</p>
+<p>误删本身也会被复制。假设 02:00 有一致的全量备份及对应日志坐标，10:15 提交误删，10:16 又有合法订单。先保留可用备份和完整 binlog，在隔离实例恢复全量，按日志中确认的事务边界重放到误删之前。只用秒级时间可能截错同一秒的合法提交。</p>
+<p>接着按业务键对照当前库，区分误删、随后重建、已退款等记录，核对明细与支付流水。审批并演练增量修复，保留回退记录。直接把全库替换成 10:15 之前的副本会覆盖 10:16 的正常订单。演练<a href="https://dev.mysql.com/doc/refman/8.4/en/point-in-time-recovery.html">按时间点恢复</a>时，测出最后可恢复的事务距故障有多远，与允许丢失的数据时间窗口（RPO）比较。再把服务恢复用时与允许中断的时长（RTO）比较。</p>
+
+<h2 id="quiz">口述练习 · 每次只换一个条件</h2>
+<details><summary>半同步要求一份确认，R1 已确认，用户却读 R2。订单一定存在吗？</summary><p>R2 可能还未接收。即使读 R1，也要确认对应事务已经执行并且查询使用新的读视图。先查路由，再看事务集合。</p></details>
+<details><summary>副本的累计执行集合已经包含 S:102，查询依然为空，先查什么？</summary><p>先查实际连接的节点、复制过滤、事务快照和读缓存。再沿订单 ID 看后续是否有删除、状态变更或租户条件不符。不要仅凭等待函数的返回值判断业务结果。</p></details>
+<details><summary>两台副本分别执行了 S:1-100:102 和 S:1-101，选谁？</summary><p>两个集合都缺另一方的一笔。检查各自中继日志和其他来源能否补齐 101、102，排除额外写入与分叉，核实业务再决定。最大序号 102 无法证明完整性。</p></details>
+<details><summary>每天有全量备份，能承诺只丢五分钟数据吗？</summary><p>还缺少对增量日志连续性、归档间隔、异地可用性和实际可恢复性的验证。必须用断点演练证明最后可恢复事务与目标相差不超过五分钟。</p></details>
+<p>回到原题 · <a href="./study-175-performance.html#q-1063">复制线程</a> · <a href="./study-175-performance.html#q-1065">写后读</a> · <a href="./study-113-mysql.html#q-717">恢复演练</a></p>
+<hr>
+<p><a href="./mysql-10-diagnostics.html">← 10 故障排查</a> · <a href="./mysql-00-guide.html">复习地图</a> · <a href="./mysql-12-sharding.html">12 分库分表 →</a></p>

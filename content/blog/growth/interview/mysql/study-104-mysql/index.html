@@ -1,0 +1,65 @@
+<!--
+title: MySQL 索引失效场景
+date: 2026-12-22
+summary: SELECT * 会导致索引失效吗？
+tags: [数据库, MySQL]
+topic: mysql
+-->
+
+<h2 id="q-667">SELECT * 会导致索引失效吗？</h2>
+
+<p><strong>解答：</strong><code>SELECT *</code> 本身不会直接导致索引失效。它可能破坏二级索引覆盖，增加回表、传输和处理开销。优化器会比较索引访问加回表与直接扫描的成本，受命中比例、行宽、统计信息和排序等因素影响。<strong>没有固定的命中比例阈值。</strong>按主键精确查一行时，即使取全部列也可能直接使用主键定位。</p>
+
+<p><strong>追问：</strong>如何验证优化器是因为回表成本放弃索引的？</p>
+
+<p><strong>追问解答：</strong>先在测试环境用 EXPLAIN ANALYZE 查看实际输出行数和耗时，结合投影列与索引定义判断取列是否需要回表。再用 <code>FORCE INDEX</code> 比较同一 SQL/数据分布；若强制二级索引需扫描大量候选并随机回表，实际更慢，说明全表扫描合理。还可只取索引列测试覆盖场景，排除统计过期、隐式转换等因素。</p>
+
+<h2 id="q-668">最左前缀原则相关的失效有哪些细节？</h2>
+
+<p><strong>解答：</strong>跳过联合索引 <code>(a,b)</code> 的前导 a 时，普通前缀访问无法直接按 b 定位。满足单表、索引覆盖、后续有范围条件等要求时，优化器可能枚举前导列的值做跳跃扫描。若索引为 <code>(a,b,c)</code>，a 固定，b 为一段范围，c 只在相同的 b 中有序。此时 c 仍可能用于过滤或覆盖，符合索引条件下推要求时还能减少回表。是否下推应核对 <code>Using index condition</code>。详见<a href="./mysql-04-indexes.html#icp">索引下推与跳跃扫描</a>。</p>
+
+<p><strong>追问：</strong>为什么 <code>&gt;=</code>、<code>&lt;=</code> 和 BETWEEN 有时不会中断后续列的匹配？</p>
+
+<p><strong>追问解答：</strong>“范围列之后索引列必失效”是过度简化。若范围退化为单值、优化器枚举多个等值范围，或后续列可做索引条件下推，后续列仍可能参与过滤；但通常不能像完整等值前缀一样缩小连续扫描区间。用 key_len、ICP、EXPLAIN ANALYZE 看实际扫描行数。</p>
+
+<h2 id="q-669">在索引列上做计算、函数或类型转换为什么会失效？</h2>
+
+<p><strong>解答：</strong>普通 B+ 树按原列值排序，优化器未必能把表达式的比较推导成原列上的查找区间。它仍可能使用其他键列、扫描覆盖索引，或选择全表扫描。以按天查询为例，确认业务时区后可将 <code>DATE(create_time) = &#39;2024-01-01&#39;</code> 改为 <code>create_time &gt;= &#39;2024-01-01&#39; AND create_time &lt; &#39;2024-01-02&#39;</code>。固定表达式也可评估匹配的函数索引。隐式类型转换要确认发生在哪一侧，参数尽量与列类型一致。</p>
+
+<p><strong>追问：</strong>函数索引在什么写法下才能被命中？</p>
+
+<p><strong>追问解答：</strong>MySQL 表达式索引要求查询谓词的表达式在语义/类型上与索引表达式匹配，例如索引 <code>LOWER(email)</code>，查询也用兼容的 <code>LOWER(email)=?</code>；隐式类型转换、不同 collation 或等价但不同写法可能让优化器不选。生成列加索引是另一做法。核对 EXPLAIN key 与实际行数。</p>
+
+<h2 id="q-670">LIKE 以 % 开头为什么失效？必须做全模糊查询怎么办？</h2>
+
+<p><strong>解答：</strong><code>LIKE &#39;Guide%&#39;</code> 有固定前缀，有机会在普通 B+ 树上确定范围。<code>LIKE &#39;%abc&#39;</code> 缺少已知起始前缀，通常不能靠这个条件定位连续区间。若查询被较窄的索引覆盖，可能选择全索引扫描，也可以利用其他条件先缩小范围。是否更快要看读取量。需要任意子串匹配时先定义匹配语义，按词建立的全文索引不能直接替代任意子串检索。</p>
+
+<p><strong>追问：</strong><code>type: index</code> 与 <code>type: ALL</code> 的成本差在哪里？</p>
+
+<p><strong>追问解答：</strong><code>ALL</code> 扫描整表记录；<code>index</code> 扫描整棵索引，若索引较窄且覆盖查询可能少读页，也可按索引顺序避免排序。但两者都可能读取大量行/页，<code>type=index</code> 不是“精准命中索引”。需结合 rows、过滤比例、回表和实际耗时评估。</p>
+
+<h2 id="q-671">OR 连接的条件为什么会整体失效？什么是 Index Merge？</h2>
+
+<p><strong>解答：</strong>当 <code>a = 1 OR b = 2</code> 只有 a 有索引时，单靠 a 的匹配项会漏掉只满足 b 的记录，因此优化器可能选择全表扫描。如果外层还有其他限制，例如 <code>tenant_id = 7 AND (a = 1 OR b = 2)</code>，仍可能先用租户索引定位。两侧都有合适索引时，优化器可能使用同表的 <strong>Index Merge</strong> 合并候选行，也可能认为扫描更便宜。改成 <code>UNION ALL</code> 前必须处理同时满足两个条件的行和 NULL 语义，否则可能改变结果。</p>
+
+<p><strong>追问：</strong>Index Merge 的 intersect/union 两种形态分别在什么场景出现？</p>
+
+<p><strong>追问解答：</strong>同一表多个单列索引条件由 AND 组合时可能用 intersect 求交；OR 组合时可能用 union 合并候选主键，再回表。它不是复合索引的等价替代，合并/排序和回表可能很贵。高频组合谓词可建匹配复合索引，比较 EXPLAIN ANALYZE 的实际计划。</p>
+
+<h2 id="q-672">IN 列表太长会导致索引失效吗？</h2>
+
+<p><strong>解答：</strong><code>IN</code> 的长度会影响行数估算与访问成本。MySQL 8.4 对非唯一索引上的多个等值范围做常规估算时，<code>eq_range_index_dive_limit</code> 默认是 200。少于 200 个等值范围时可用索引探测估算，达到 200 个时通常改用索引统计。这里数的是等值范围，未必等于原始列表项数。索引探测也属于估算。<strong>这是估算方式的切换点，不能据此断定是否使用索引。</strong>实际访问方式仍取决于命中规模、回表和其他方案的成本。详见<a href="https://dev.mysql.com/doc/refman/8.4/en/range-optimization.html">等值范围估算规则</a>。</p>
+
+<p><strong>追问：</strong>为什么 IN 列表过长时性能反而可能变差？</p>
+
+<p><strong>追问解答：</strong>大量离散范围增加优化器解析/计划成本、索引随机访问、回表和网络参数体积；命中比例高时全表扫描可能更便宜。可把大量 ID 放临时表后 JOIN、分批查询，或按业务改为连续范围；分批需注意顺序、去重与一致性。</p>
+
+<h2 id="q-673">ORDER BY 在什么情况下会产生 Using filesort？怎么优化？</h2>
+
+<p><strong>解答：</strong>触发 <code>Using filesort</code> 的典型条件有两个：<strong>排序字段不在索引中</strong>；<strong>索引顺序与 ORDER BY 不一致</strong>，例如索引是 <code>(a,b)</code> 而写成 <code>ORDER BY b, a</code>。因为 B+ 树中的顺序是 (a,b)，按 b 优先排序无法直接利用，只能取出数据后在内存/磁盘中额外排序。优化方向是让 ORDER BY 与联合索引顺序一致（并保证 WHERE 条件同样满足最左前缀），避免对排序列使用函数或表达式；分页场景还要警惕深度分页（大 offset）带来的额外排序与回表开销。</p>
+
+<p><strong>追问：</strong>索引 <code>(a,b)</code> 下 <code>WHERE a = ? ORDER BY b</code> 能避免 filesort 吗？</p>
+
+<p><strong>追问解答：</strong>通常可以：a 为等值，索引中该 a 段按 b 有序，可顺序读取。但若查询要回表且结果很多，优化器可能选别的计划；b 的排序方向、collation、NULL 和额外条件也有影响。以实际 EXPLAIN 的 Extra 和性能为准。</p>
+
+<p><a href="./study-000-overview.html">专题目录</a> · <a href="./study-240-references.html">资料来源与版权说明</a></p>

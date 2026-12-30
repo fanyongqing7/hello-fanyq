@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="430" viewBox="0 0 720 430" role="img" aria-labelledby="title detail">
+  <title id="title">同一组 Stock 候选对应三个注入点</title>
+  <desc id="detail">默认单值选择首选项 central，限定快送的单值选择 local，全量 Map 包含二者。</desc>
+  <defs><marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#647686"/></marker></defs>
+  <rect width="720" height="430" rx="22" fill="#fffaf1"/>
+  <g font-family="system-ui, sans-serif" font-size="21" fill="#183153">
+    <text x="26" y="43" font-weight="bold" font-size="25">两个仓库，三个注入点</text>
+    <g text-anchor="middle">
+      <!-- 编号和仓库身份始终配对，颜色只用于辅助定位。 -->
+      <rect x="26" y="68" width="317" height="60" rx="10" fill="#cdeee5"/>
+      <rect x="377" y="68" width="317" height="60" rx="10" fill="#ffe1cb"/>
+      <text x="184" y="106">central · C · @Primary</text>
+      <text x="535" y="106">local · L · @Qualifier("fast")</text>
+      <text x="134" y="172" font-weight="bold">注入点</text>
+      <text x="367" y="172" font-weight="bold">选择条件</text>
+      <text x="604" y="172" font-weight="bold">最终注入</text>
+      <!-- 同列对齐选择依据与结果，让单值首选和多值收集可以直接比较。 -->
+      <g fill="#e6edf1">
+        <rect x="26" y="193" width="216" height="55" rx="10"/>
+        <rect x="26" y="269" width="216" height="55" rx="10"/>
+        <rect x="26" y="345" width="216" height="55" rx="10"/>
+      </g>
+      <text x="134" y="228">Stock ordinary</text>
+      <text x="134" y="304">Stock express</text>
+      <text x="134" y="380">Map&lt;String, Stock&gt;</text>
+      <text x="367" y="228">选一个，优先 C</text>
+      <text x="367" y="304">只匹配 fast</text>
+      <text x="367" y="380">收集所有匹配项</text>
+      <rect x="516" y="193" width="178" height="55" rx="10" fill="#cdeee5"/>
+      <rect x="516" y="269" width="178" height="55" rx="10" fill="#ffe1cb"/>
+      <rect x="516" y="345" width="83" height="55" rx="10" fill="#cdeee5"/>
+      <rect x="611" y="345" width="83" height="55" rx="10" fill="#ffe1cb"/>
+      <text x="605" y="228">C</text><text x="605" y="304">L</text>
+      <text x="557" y="380">C</text><text x="652" y="380">L</text>
+    </g>
+    <g stroke="#647686" stroke-width="2.5" fill="none" marker-end="url(#tip)">
+      <path d="M461 220H504"/><path d="M461 296H504"/><path d="M461 372H504"/>
+    </g>
+  </g>
+</svg>

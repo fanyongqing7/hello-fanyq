@@ -1,0 +1,169 @@
+<!--
+title: JUC 02｜JMM、happens-before 与 volatile 的边界
+date: 2026-12-23
+summary: Java 内存模型如何决定一次读取能看到哪些写入？从 volatile 的正确用法出发，推导跨线程可见性，解释双重检查锁、内存屏障和复合操作的限制。
+tags: [Java, JUC, JMM, volatile]
+-->
+
+<p><a href="./juc-00-guide.html">JUC 学习地图</a> · 第 02 / 12 篇</p>
+
+<h2 id="model">JMM 是什么，解决什么问题？</h2>
+<p><strong>Java 内存模型（JMM）规定多个线程读写共享变量时，一次读取允许看到哪些写入。</strong> 一个线程改了变量，另一个线程能否看到新值，要看它们之间建立了什么同步关系。</p>
+<p>JVM 的堆、栈、方法区描述数据如何组织。知道一个字段位于堆上，只能说明多个线程可能访问它。编译器可能合并或移动访问，处理器也可能使用写缓冲和乱序执行。JMM 规定所有这些优化必须保留哪些可观察的结果，让程序员可以用统一规则判断代码在不同平台上是否正确。</p>
+
+<h3 id="properties">原子性、可见性和有序性</h3>
+<table>
+<thead><tr><th>性质</th><th>关心的问题</th><th>典型例子</th></tr></thead>
+<tbody>
+<tr><td>原子性</td><td>一个操作能否被拆开观察或交错执行？</td><td>单次 int 读写不会撕裂，i++ 却包含读、加、写三个动作。</td></tr>
+<tr><td>可见性</td><td>一个线程的写入，另一线程在什么条件下能看到？</td><td>读者观察到就绪标志后，能否读到已经填写的数据？</td></tr>
+<tr><td>有序性</td><td>哪些动作的先后关系必须得到保证？</td><td>写者要先准备数据再发布，读者要先确认发布再取数据。</td></tr>
+</tbody>
+</table>
+
+<h2 id="volatile">volatile 怎么用？</h2>
+<p><strong>最简单的用途是传递状态。</strong> 在共享字段上声明 volatile，一个线程写入新状态，其他线程读取同一个字段来决定是否继续。更重要的用途是安全发布，写者通过一个标志告诉读者，标志之前的普通写入也已准备好。</p>
+<p>下面的对象只发布一次。T1 是唯一写者，T2 是读者，两者持有同一个对象。读取尚未就绪时明确返回空结果，避免把初始值 0 误认为已经发布的数据。</p>
+<pre><code>import java.util.OptionalInt;
+
+/** 一个写者只发布一次整数，发布后不再修改，读者可在任意时刻尝试读取。 */
+final class PublishedInt {
+    // 实际数据由普通字段保存，依赖 ready 的发布顺序保证可见性。
+    private int data;
+    // 初始为 false，写者填好数据后才允许读者使用它。
+    private volatile boolean ready;
+
+    /** 仅由 T1 调用一次，发布本次写入的值。 */
+    void publish(int value) {
+        // 先完成普通写入，再写 volatile 标志，不能交换两行的次序。
+        data = value;
+        ready = true;
+    }
+
+    /** T2 先确认发布状态，未就绪时返回空，成功后返回已经写入的数据。 */
+    OptionalInt read() {
+        // 若尚未观察到发布，普通字段还没有可依赖的可见性保证。
+        if (!ready) {
+            return OptionalInt.empty();
+        }
+        // 读取普通字段的动作必须位于成功检查标志之后。
+        return OptionalInt.of(data);
+    }
+}</code></pre>
+<p>如果 T1 调用 <code>publish(42)</code>，T2 可以在发布前读到空结果。一旦 T2 读到 ready 为 true，就必须得到 42。这里的关键在于 <strong>data 本身没有声明为 volatile</strong>。</p>
+
+<h2 id="happens-before">happens-before 如何保证可见性？</h2>
+<p>happens-before 通常译为“先行发生”。它描述两个动作之间必须成立的顺序关系。若 A 先行发生于 B，B 就必须尊重 A 的内存效果。它不要求处理器严格按照这两个动作在源码中的位置发射指令。</p>
+<p>判断一段代码时，先找到要传递的写入和最终读取，再用以下规则把它们连接起来。</p>
+<ul>
+<li><strong>程序次序。</strong> 同一线程内，前一个动作先行发生于程序次序中的后一个动作。</li>
+<li><strong>跨线程同步。</strong> 同一 volatile 字段的写先行发生于同步顺序中后续的读。同一监视器的解锁也先行发生于后续对它的加锁。</li>
+<li><strong>线程生命周期。</strong> start 先行发生于被启动线程的动作，线程的动作先行发生于其他线程对其终止的检测。中断请求也能与对该中断的检测建立关系。</li>
+<li><strong>传递性。</strong> 若 A 先行发生于 B，B 又先行发生于 C，则 A 先行发生于 C。</li>
+</ul>
+
+<h3 id="publication">普通字段 data 为什么也能被看到？</h3>
+<a href="./images/publication.svg" target="_blank" rel="noopener"><img src="./images/publication.svg" alt="T1 先写 data 再写 ready，T2 读到 ready 为真再读 data。程序次序与 volatile 同步边连成一条 happens-before 路径。"></a>
+<ol>
+<li><strong>① → ②</strong> T1 的程序次序给出写数据先于写标志。</li>
+<li><strong>② → ③</strong> 对同一个 volatile 字段的写与同步顺序中后续的读建立同步关系。本例只有一次写 true，因此读到 true 就能确定对应的发布。</li>
+<li><strong>③ → ④</strong> T2 先确认标志，再读取数据，这也是程序次序。</li>
+</ol>
+<p>按 <a href="https://docs.oracle.com/javase/specs/jls/se17/html/jls-17.html#jls-17.4.5">JLS §17.4.5</a> 的传递性，① 先行发生于 ④。在初始写与 ④ 之间已经有一次按此关系排序的写 42，且没有其他竞争写，④ 就不能再读到初始值 0。这个推理没有要求处理器严格按图中的时间点发射指令。</p>
+<p>两个线程访问同一个变量，至少一方写入，冲突访问之间又没有 happens-before 顺序，就存在<strong>数据竞争</strong>。另一个更宽泛的概念是<strong>竞态条件</strong>，它表示结果依赖某种不可靠的执行时机。即便单独的访问都受到保护，先检查再修改仍可能发生竞态。</p>
+
+<h2 id="pitfalls">volatile 能保证什么，不能保证什么？</h2>
+<p><strong>volatile 能发布此前的写入，但不能保证复合更新的原子性。</strong> 两个线程同时对 volatile int 执行 i++，完全可能发生下面的访问顺序。</p>
+<table>
+<thead><tr><th>次序</th><th>T1</th><th>T2</th><th>共享值</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>读到 0</td><td>尚未读取</td><td>0</td></tr>
+<tr><td>2</td><td>保留旧值</td><td>读到 0</td><td>0</td></tr>
+<tr><td>3</td><td>写入 0 + 1</td><td>保留旧值</td><td>1</td></tr>
+<tr><td>4</td><td>已经完成</td><td>写入 0 + 1</td><td>1</td></tr>
+</tbody>
+</table>
+<p>每次读写都满足单次访问要求，最后却只增长了一次。要得到 2，必须把读取旧值和提交新值放进同一个不可分割的操作，例如用 AtomicInteger.incrementAndGet()，或者用同一把锁保护完整的自增过程。</p>
+<p>安全发布也有范围限制。先读 data 到局部变量，再检查 ready，等于颠倒了图中的 ③ 和 ④。读到 true 不会刷新已保存的快照。第一次发布后若保持 ready 为真又继续修改 data，原来的 volatile 写也不能替后来的修改提供发布保证。</p>
+
+<h3 id="practice">volatile、原子类和锁如何选择？</h3>
+<table>
+<thead><tr><th>要求</th><th>可选方案和前提</th></tr></thead>
+<tbody>
+<tr><td>一个写者发布一组状态</td><td>构造不可变快照，一次替换 volatile 引用。读者取一次引用后读同一版本的字段。</td></tr>
+<tr><td>多个线程竞争更新一个值</td><td>使用原子类的读改写方法。若有条件限制，考虑 CAS 重试。</td></tr>
+<tr><td>多个字段必须一起满足约束</td><td>所有相关访问使用同一把锁，或把整份状态作为单个不可变对象原子替换。</td></tr>
+<tr><td>仅需静态延迟初始化</td><td>可考虑静态内部类持有实例，依赖 <a href="https://docs.oracle.com/javase/specs/jls/se17/html/jls-12.html#jls-12.4.2">类初始化规则</a>，减少手写同步协议。</td></tr>
+</tbody>
+</table>
+
+<h2 id="dcl">双重检查锁为什么还需要 volatile？</h2>
+<p>双重检查锁（DCL）用于延迟初始化。它既要避免多个线程重复构造实例，又希望初始化完成后，读者可以不进同步块就拿到一个构造完整的对象。</p>
+<p>其中同步块负责串行创建，volatile 引用负责向未进入同步块的读者发布构造结果。把前面图中的 data 换成对象字段，把 ready 换成实例引用，就能看清两者的分工。下面假设构造期间没有把 this 提前传给其他线程。</p>
+<pre><code>/** 仅在首次访问时初始化，之后允许通过 volatile 快速读取完成构造的实例。 */
+final class Lazy {
+    // 共享引用既表示是否完成初始化，也向无锁读者发布构造阶段的写入。
+    private static volatile Lazy instance;
+    // 以普通字段演示构造结果的可见性，此处在构造完成后不再改变它。
+    private int value;
+
+    /** 限制外部创建实例，先完成内部状态初始化，再由 get 发布引用。 */
+    private Lazy() {
+        value = 42;
+    }
+
+    /** 返回共享实例。首次访问竞争时只有持有类锁且复查为空的线程负责创建。 */
+    static Lazy get() {
+        // 快速路径只读一次 volatile 引用，命中后直接返回这份快照。
+        Lazy local = instance;
+        // 首次检查为空才需要竞争类锁。
+        if (local == null) {
+            // 对可能创建对象的线程互斥，等待期间其他线程可能已经发布实例。
+            synchronized (Lazy.class) {
+                // 用最新的共享引用覆盖进入锁之前的旧快照。
+                local = instance;
+                // 只有复查后仍为空才构造并发布，避免重复创建。
+                if (local == null) {
+                    local = new Lazy();
+                    instance = local;
+                }
+            }
+        }
+        // 快速路径和慢速路径都返回已经确认的同一实例。
+        return local;
+    }
+}</code></pre>
+<p>第一次检查减少已初始化时的锁竞争。第二次检查解决两个线程都在锁外读到 null 的问题。volatile 则让构造阶段的普通写通过引用发布给走快速路径的读者。只保留同步块会漏掉快速路径，它没有获取同一把锁。只保留 volatile 又无法阻止两个线程都执行构造。</p>
+
+<h2 id="barriers">从 HotSpot 源码看内存屏障</h2>
+<p>内存屏障用于约束特定访问之间的重排。看 Java 源码时先确认操作需要什么可见性，再看虚拟机如何实现这些要求。</p>
+<p>先读 <a href="https://github.com/openjdk/jdk/blob/jdk-17%2B35/src/java.base/share/classes/java/util/concurrent/atomic/AtomicBoolean.java#L47-L96">OpenJDK 17 的 AtomicBoolean</a>。内部用 volatile int 表示真假，<code>get()</code> 读该值，<a href="https://github.com/openjdk/jdk/blob/jdk-17%2B35/src/java.base/share/classes/java/util/concurrent/atomic/AtomicBoolean.java#L136-L154">set()</a> 写该值。要在值仍与预期一致时才更新，<code>compareAndSet()</code> 还要借助 VarHandle 执行原子读改写。</p>
+<p>再看 C2 即时编译器。<a href="https://github.com/openjdk/jdk/blob/jdk-17%2B35/src/hotspot/share/opto/parse3.cpp#L114-L205">parse3.cpp</a> 解析字段访问时检查 <code>is_volatile()</code>，给相应访问标上 <code>MO_SEQ_CST</code>。沿这个标记到 <a href="https://github.com/openjdk/jdk/blob/jdk-17%2B35/src/hotspot/share/gc/shared/c2/barrierSetC2.cpp#L200-L292">barrierSetC2.cpp</a>，可以看到不同访问对应的屏障节点。</p>
+<p>读屏障名称时，LoadLoad、LoadStore、StoreStore、StoreLoad 分别指需要约束的前后两类内存访问。发布端强调前面的访问不能越过发布，获取端强调后面的访问不能越过确认。volatile 还要求相关同步动作满足同步顺序。最终机器指令取决于处理器与编译优化，不能从 Java 代码机械推导出永远一样的四条指令。</p>
+
+<h2 id="experiment">交换发布顺序的对照实验</h2>
+<p>下载 <a href="./files/Publication.java" download="Publication.java">Publication.java</a>，在文件所在目录用 JDK 17 运行。每次试验用新对象，T1 先启动 T2，之后才填写字段。这样可以排除 start 自动发布启动前写入的影响。</p>
+<pre><code>java Publication.java</code></pre>
+<p>先看 <code>observe(true)</code>。即使 ready 已声明为 volatile，下面的顺序也足以让 T2 读到 0。</p>
+<pre><code>// 反例先发布 ready。T2 一旦观察到 true 就会读取 data。
+ready = true;
+// 等 T2 完成读取，固定它在 data 写入之前读到初始值的合法交错。
+int seen = read.get(5, TimeUnit.SECONDS);
+// 后来的写入无法修改已经返回的整数快照。
+data = 42;
+return seen;</code></pre>
+<p>正常输出如下。第二个值来自 <code>observe(false)</code>，T1 先写 data，再发布 ready。</p>
+<pre><code>early=0 complete=42</code></pre>
+<p>对照组的 <code>get</code> 把读取固定在数据写入之前。即使 CPU 严格按源码顺序执行也会得到 0。<strong>这个实验复现了过早发布，不构成硬件重排的证据。</strong> 若只删掉 volatile 并反复运行，碰巧次次正确也无法证明程序有保证。</p>
+
+<p>附件为了演示两个线程的配合，使用最长三秒的自旋等待。<code>Thread.onSpinWait()</code> 只提供处理器提示，可见性仍由 volatile 保证。实际等待可能持续较久时，应选择能阻塞或异步通知的协作方式。</p>
+
+<h2 id="quiz">JMM 与 volatile 的常见追问</h2>
+<details><summary>追问 1 · T2 读到 ready 为 false，能断定 data 一定为 0 吗？</summary><p>不能。T1 可能已经写了 data，但还没发布 ready。此时读者也没有通过本次发布得到可见性保证。正确协议是在标志为 false 时不消费数据。</p></details>
+<details><summary>追问 2 · T1、T2 用了同一个类的两个实例，各自操作同名 volatile 字段，会建立同步关系吗？</summary><p>不会。实例字段归属于具体对象。要连接这次发布，读写必须针对同一个同步变量，或者另有一条有效的传递路径。</p></details>
+<details><summary>追问 3 · 把引用声明为 volatile，是否能让它指向的数组元素都获得 volatile 语义？</summary><p>不能。对引用的发布可以传递之前的初始化写入，之后单独修改数组元素仍需同步。逐元素原子更新可用 AtomicIntegerArray，整体一致读取则可用快照替换。</p></details>
+<details><summary>追问 4 · 双重检查锁的第二次检查为何要重新读共享引用？</summary><p>如果只判断锁外缓存到 local 的 null，T2 即使等到 T1 已完成初始化再进入，旧快照仍为 null，仍会创建第二个实例。获得锁提供了可见性，真正重新读取才利用了这份保证。</p></details>
+<details><summary>追问 5 · 只要 A 先行发生于 B，B 就一定读到 A 写入的那个值吗？</summary><p>还要看是否存在其他写入及它们的顺序。例如同一写者先写 1 又写 2，再发布标志，读者应看到 2。两个写都先行发生于读取，却不能任选一个。本文得到唯一结果 42，依赖只有一次非初始写的前提。</p></details>
+<p>相关练习 <a href="./study-011-concurrency.html#q-161">双重检查锁的安全发布</a></p>
+<hr>
+<p><a href="./juc-01-threads.html">← 上一篇 · 线程与中断</a> · <a href="./juc-00-guide.html">学习地图</a> · <a href="./juc-03-synchronized.html">下一篇 · synchronized 与监视器 →</a></p>

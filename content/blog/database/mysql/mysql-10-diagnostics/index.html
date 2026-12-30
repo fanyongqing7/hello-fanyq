@@ -1,0 +1,155 @@
+<!--
+title: MySQL 10｜订单突然超时，怎样查慢 SQL、锁等待与资源耗尽？
+date: 2026-12-23
+summary: 从一次上线后连接池排队的推演开始，用 Performance Schema、sys 和 InnoDB 状态还原阻塞链。区分 CPU、I/O、行锁、元数据锁、长事务、复制延迟和磁盘空间问题。
+tags: [MySQL, 故障排查, 慢查询, Performance Schema, 锁等待]
+-->
+<p><a href="./mysql-00-guide.html">复习地图</a> · 第 10 / 15 篇</p>
+<p>10:02，发布系统开始给订单表加索引。10:03，原本只要几毫秒的订单查询大面积超时，应用借连接要等 2 秒，数据库 CPU 只有 22%。扩连接池、加实例、终止最慢查询，哪个动作能先恢复服务？把这个推演的问题留到查完等待关系再答。</p>
+<blockquote><p><strong>30 秒回答</strong>　先把一次请求拆成借连接、数据库执行与等待、传输和应用处理，圈定受影响的实例、接口和时间段。对照变更记录，查当前会话和锁等待，再按 SQL 模板比较同一窗口的调用量、总耗时与扫描量。确认谁在等谁，再暂停有问题的变更或限制流量。最后验证业务成功率、尾延迟、等待队列以及数据一致性。</p></blockquote>
+
+<h2 id="triage">前一分钟 · 确认哪一段在排队</h2>
+<p>取一笔超时请求和一笔正常请求，按同一时区比对追踪记录。假设一次请求耗时 2,300 毫秒，其中借连接 2,000 毫秒、执行 SQL 15 毫秒、其余处理 285 毫秒。只优化这条 15 毫秒的 SQL，解释不了前面的两秒。要找到当时占住连接的那批请求。</p>
+<ol>
+<li>确认影响是单个接口、单个租户、某个读副本，还是整个写实例。核对错误码、每秒成功数、超时率、P95 与 P99。只统计成功请求会漏掉大量超时。</li>
+<li>把发布时间、DDL、报表、批处理、备份、流量和重试次数放在同一时间线上。优先限制非关键任务与重复重试，保护订单提交路径，同时保留现场样本。</li>
+<li>用已有监控和获授权的诊断账号采集证据。以下示例按 MySQL 8.4 的 Performance Schema 和 sys 视图编写。结果为空时还要核实权限、采集开关和采样时机。日志、连接信息和死锁报告可能包含业务参数，分享前脱敏。</li>
+</ol>
+<pre><code>-- 在目标实例按状态统计连接，识别同一类等待是否集中增长，不采集客户 SQL 原文。
+SELECT COMMAND, STATE, COUNT(*) AS sessions, MAX(TIME) AS max_state_seconds
+FROM performance_schema.processlist
+GROUP BY COMMAND, STATE
+ORDER BY sessions DESC LIMIT 15;
+
+-- 记录当前连接上限，将下面的当前连接数、非休眠线程数与历史峰值分开比较。
+SELECT @@GLOBAL.max_connections AS connection_limit;
+
+-- 对计数器取固定时间窗口的增量。Threads_connected 和 Threads_running 则看当时的值。
+SHOW GLOBAL STATUS WHERE Variable_name IN
+  ('Threads_connected', 'Threads_running', 'Max_used_connections',
+   'Connection_errors_max_connections', 'Aborted_connects', 'Uptime');</code></pre>
+<p>若几十个连接都处于 <code>Waiting for table metadata lock</code>，直接跳到<a href="#mdl">元数据锁</a>。若大量线程在执行且 CPU 同时升高，优先检查热门 SQL。<code>TIME</code> 对普通客户端线程是处于当前状态的秒数，Sleep 很久只说明连接空闲，还要另查它是否留着事务。</p>
+
+<h2 id="slow-sql">慢 SQL · 怎样找出真正消耗最多的查询？</h2>
+<p>慢查询日志适合回看具体执行。先确认是否启用、输出到哪里、耗时和扫描门槛是什么。MySQL 8.4 默认关闭慢查询日志，<code>long_query_time</code> 默认 10 秒。未达到阈值的高频请求、尚未结束的请求都可能没出现。初始锁的获取时间不计入该日志的执行时间，写日志的先后也不能当作开始顺序。</p>
+<pre><code>-- 只读核对全局慢日志配置。已有应用连接的会话阈值可能不同，需结合实际连接配置。
+SHOW GLOBAL VARIABLES WHERE Variable_name IN
+  ('slow_query_log', 'log_output', 'long_query_time', 'min_examined_row_limit');
+
+-- 按库和摘要找累计耗时大的模板，计时字段单位为皮秒。仅输出摘要标识，避免带出原始参数。
+SELECT SCHEMA_NAME, DIGEST, COUNT_STAR,
+       ROUND(SUM_TIMER_WAIT / 1e12, 3) AS total_seconds,
+       SUM_ROWS_EXAMINED, SUM_ROWS_SENT, SUM_CREATED_TMP_DISK_TABLES
+FROM performance_schema.events_statements_summary_by_digest
+WHERE SCHEMA_NAME = DATABASE() AND DIGEST IS NOT NULL
+ORDER BY SUM_TIMER_WAIT DESC LIMIT 10;</code></pre>
+<p>先选中正确的业务库，<code>DATABASE()</code> 为空时上面的筛选没有结果。摘要中的库是执行时的默认库，跨库语句还要检查其他默认库。需要看模板时按库和 DIGEST 在授权环境核对 <code>DIGEST_TEXT</code>，再从应用追踪拿到脱敏的典型参数和异常参数。</p>
+<p>上面展示的是<strong>累计榜</strong>。要找最近一分钟的增量，优先用已有监控对同一实例、同一库和摘要的两次完整采样做差，再按差值排名。只取两份前十名会漏掉新冒出的模板。实例重启、计数被清空或条目缺失时，先恢复可比的基线。</p>
+<table>
+<thead><tr><th>一分钟内的示例</th><th>调用量与平均耗时</th><th>累计耗时</th><th>应该追查的证据</th></tr></thead>
+<tbody>
+<tr><td>订单列表</td><td>12,000 次 × 30 毫秒</td><td>360 秒</td><td>前端重复调用、热点用户、每次检查与返回行数</td></tr>
+<tr><td>运营报表</td><td>2 次 × 8 秒</td><td>16 秒</td><td>是否集中读冷页、占用临时空间或阻塞其他请求</td></tr>
+</tbody>
+</table>
+<p>请求可以并发，所以一分钟累计 360 秒是可能的，相当于平均有约 6 个执行中的请求占用这段时间。这里含等待，不能直接折算成 6 个 CPU 核。每次平均耗时用增量总时长除以增量次数，次数为零时不算。若订单列表平均检查 30,000 行只返回 20 行，带上相同参数去<a href="./mysql-09-optimization.html#analyze">对照执行计划</a>。若只查一行却等了数秒，先查锁。</p>
+
+<h2 id="resources">CPU 高、I/O 慢、连接耗尽，分别补哪一项证据？</h2>
+<table>
+<thead><tr><th>现象</th><th>怎样区分可能的原因</th><th>优先可撤回的动作</th></tr></thead>
+<tbody>
+<tr><td>CPU 持续高</td><td>先确认是 mysqld 在消耗 CPU，再比调用量与单次检查行数。单次稳定但调用暴增时看重试与 N+1 查询。单次扫描暴增时查计划、排序、表达式和参数分布</td><td>限非关键查询、撤回引发全量扫描的改动，用实际计划验证后再改索引</td></tr>
+<tr><td>设备读延迟高</td><td>对照存储读取队列、吞吐、Buffer Pool 未命中增量与大扫描开始时间。核对是否刚重启、批量报表是否挤走热点页</td><td>降低报表并发，暂停无时效要求的扫描，观察前台读延迟能否恢复</td></tr>
+<tr><td>写延迟高，提交变慢</td><td>看设备写延迟、同步写耗时、脏页趋势、等待空闲页次数及 redo 相关等待。区分日志同步、后台刷脏和临时文件争抢同一设备</td><td>缩小批次、错开导入与备份。不要为降低延迟直接放松事务持久性</td></tr>
+<tr><td>应用池满，数据库连接数仍低</td><td>看池内活跃数、借用等待、归还时间、连接泄漏与持有连接期间的远程调用。排查应用实例间是否分配失衡</td><td>限制上游并发、修复归还路径。确认事务边界后把慢外部调用移出持锁区间</td></tr>
+<tr><td>数据库提示 Too many connections</td><td>核对上限拒绝计数增量、各服务实例数乘池上限、其他客户端、活动与休眠连接。大量等待者可能源于同一个阻塞事务</td><td>降低非核心服务的连接占用和重连速率，先处理阻塞源。扩上限前验证内存与处理能力</td></tr>
+</tbody>
+</table>
+<p>例如 12 个应用实例各允许 40 个连接，理论上仅这个服务就可能占 480 个。若数据库普通连接上限 400，峰值时其他服务和运维任务还要共用这份容量。但不能仅凭 480 大于 400 就判定已经耗尽，要看实际连接、连接拒绝数和池等待。更多并发若只增加磁盘队列，扩池反而会拉长恢复时间。</p>
+<pre><code>-- 在同一实例前后采样。reads、wait_free、log_waits、写入字节和磁盘临时表用增量判断。
+SHOW GLOBAL STATUS WHERE Variable_name IN
+  ('Innodb_buffer_pool_read_requests', 'Innodb_buffer_pool_reads',
+   'Innodb_buffer_pool_pages_dirty', 'Innodb_buffer_pool_wait_free',
+   'Innodb_log_waits', 'Innodb_data_written', 'Created_tmp_disk_tables');</code></pre>
+<p><code>Innodb_log_waits</code> 关注日志缓冲区不足导致必须先等刷新，并不能单独说明每次提交的同步写有多慢。内部磁盘临时表计数也不是临时文件字节数。用设备监控和目标 SQL 在同一时间段的变化互相印证。</p>
+
+<h2 id="locks">行锁与长事务 · 从等待者逆向找持有者</h2>
+<pre><code>-- 找出当前 InnoDB 数据锁的等待边，保留目标表和索引，按已等待时间优先查看最久的关系。
+SELECT waiting_pid, blocking_pid, wait_age_secs,
+       locked_table_schema, locked_table_name, locked_index,
+       waiting_lock_mode, blocking_lock_mode
+FROM sys.innodb_lock_waits
+ORDER BY wait_age_secs DESC LIMIT 20;
+
+-- 用上一步的连接号对应 trx_mysql_thread_id，确认事务年龄、状态和可能的回滚规模。
+SELECT trx_mysql_thread_id AS connection_id, trx_state, trx_started,
+       trx_rows_locked, trx_rows_modified
+FROM information_schema.innodb_trx
+ORDER BY trx_started LIMIT 20;</code></pre>
+<p>假设看到两条边 <code>91 → 72</code>、<code>72 → 48</code>，左侧等待右侧。先查 48 的事务开始时间和应用调用，再验证它是否还在等其他资源。48 即使显示 Sleep，也可能上一条 UPDATE 后没有提交。等待视图中的当前语句可能为空，可在已启用历史采集时对照线程映射与语句历史，或回到应用追踪查最近几个动作。</p>
+<p>需要确认锁范围时，用 <code>performance_schema.data_lock_waits</code> 的请求锁与阻塞锁标识关联 <code>data_locks</code>，核对引擎、对象、索引、锁类型、模式和状态。不要把内部线程号当连接号。若 UPDATE 改一行却扫过许多记录，检查隔离级别、实际使用的索引与访问范围。大量记录锁可能造成全表业务受影响，不能据此推断发生了锁升级。</p>
+<h3 id="long-transaction">只读事务也能让历史版本堆积</h3>
+<p>假设 9:00 的报表在可重复读事务中建立快照，随后连接一直未归还。其他事务持续修改订单，旧快照仍可能读取旧值，purge 就不能清理仍有用的历史版本。看最老事务、undo 空间，以及 InnoDB 状态里 <code>History list length</code> 的趋势。这个长度不等同于未清理的行数或字节数，写入突然增加也会让它上升。</p>
+<p>优先由事务所属应用按业务结果正常提交或回滚。只中止当前语句的 <code>KILL QUERY</code> 会保留连接，之前语句取得的锁可能仍在。终止连接会触发未完成事务的回滚，可能持续很久。处置前核实实例、连接身份、事务规模和业务影响，切勿凭一张过时的截图批量断连接。</p>
+
+<h2 id="mdl">回到开篇 · 在线加索引，为什么普通查询也在等？</h2>
+<pre><code>-- 检查目标表上的元数据锁等待，比较申请方和持有方的连接号及锁类型。
+SELECT object_schema, object_name, waiting_pid, waiting_lock_type,
+       blocking_pid, blocking_lock_type, waiting_query_secs
+FROM sys.schema_table_lock_waits
+WHERE object_schema = DATABASE() AND object_name = 'orders'
+ORDER BY waiting_query_secs DESC LIMIT 20;</code></pre>
+<table>
+<thead><tr><th>推演时刻</th><th>证据</th><th>推断</th></tr></thead>
+<tbody>
+<tr><td>09:58</td><td>连接 48 开启事务查过 orders，之后一直 Sleep</td><td>事务仍可能持有这张表的共享元数据锁（MDL）</td></tr>
+<tr><td>10:02</td><td>连接 72 的 DDL 正申请排他 MDL，等待连接 48</td><td>在线 DDL 切换表定义仍需排他锁</td></tr>
+<tr><td>10:03</td><td>新订单查询出现 Waiting for table metadata lock，池等待暴涨</td><td>后续读可能排到待处理的排他锁请求后面。业务连接被占住，CPU 却不高</td></tr>
+</tbody>
+</table>
+<p>再用 <code>performance_schema.metadata_locks</code> 对照该表的 <code>GRANTED</code> 与 <code>PENDING</code>，通过 <code>OWNER_THREAD_ID</code> 关联 <code>performance_schema.threads.THREAD_ID</code> 找到 <code>PROCESSLIST_ID</code>。表上可能有多个持有者，不能仅凭同表出现两条记录就判定它们冲突。</p>
+<p>若证据如上，优先暂停后续发布，评估撤销正在排队的 DDL 能否先让读请求恢复，另由业务方结束遗留事务。若 DDL 已进入构建或切换阶段，取消本身可能有清理开销。复查等待队列、连接借用时间和订单成功率后，再安排重试。下次发布前检查长事务，为 DDL 会话设置合理的 <code>lock_wait_timeout</code> 并在超时后停止自动重试。<code>innodb_lock_wait_timeout</code> 针对 InnoDB 行锁等待，不能替代 MDL 等待控制。</p>
+
+<h2 id="deadlock">死锁已经自行解除，事后怎么查？</h2>
+<pre><code>-- 在授权环境查看最近一次检测到的死锁及事务、历史链和 I/O 概况。输出可能包含敏感 SQL。
+SHOW ENGINE INNODB STATUS;</code></pre>
+<p>在 <code>LATEST DETECTED DEADLOCK</code> 中先核对时间，再对每个事务写下“已持有的锁、正在等的锁、被选中回滚的事务”。若 A 改完 42 再改 51，B 改完 51 再改 42，双方要的是对方手里的排他锁，等待就成了环。当前等待视图为空完全可能，因为引擎已经选择一方回滚。若故障频繁，可在受控时间内评估启用 <code>innodb_print_all_deadlocks</code>，注意日志空间与敏感信息，采集后恢复原配置。</p>
+<ul>
+<li>收到死锁错误 1213 时，InnoDB 选中的事务已回滚。从事务起点重新读取并校验状态，只对可安全重放的完整业务单元做有限次数、带退避的重试。已发生的外部扣款或通知要单独保证幂等。</li>
+<li>收到 InnoDB 行锁等待超时 1205 时，默认只回滚失败语句，事务内之前的修改可能仍在。先确认事务状态和 <code>innodb_rollback_on_timeout</code>，业务要求整体成功时主动回滚整个单元，不能继续提交半笔订单。</li>
+<li>统一按主键顺序获取资源，缩短事务，避免事务里等网络，给定位条件配合适的索引。排序一致仍可能遇到外键、二级索引和范围锁争用，应用要保留错误处理。</li>
+</ul>
+
+<h2 id="replication">刚支付却显示待付款 · 区分复制延迟与应用缓存</h2>
+<pre><code>-- 在实际承担读流量的副本上核对每个通道的接收、应用进度及最近错误，原始输出只在授权环境查看。
+SHOW REPLICA STATUS;
+
+-- 多线程应用时按通道查工作线程状态与错误编号，避免只看协调线程的总览。
+SELECT CHANNEL_NAME, WORKER_ID, SERVICE_STATE, LAST_ERROR_NUMBER
+FROM performance_schema.replication_applier_status_by_worker
+ORDER BY CHANNEL_NAME, WORKER_ID;</code></pre>
+<p>先确认支付事务确实提交，并记录读请求命中的实例和缓存。对照源端进度、<code>Replica_IO_Running</code>、<code>Replica_SQL_Running</code>、接收位置与应用位置，以及 <code>Last_IO_Error</code> 和 <code>Last_SQL_Error</code>。源端推进而接收端不动，先查网络与接收线程。接收继续、应用停滞时查工作线程、锁等待、大事务与副本 I/O。</p>
+<p><code>Seconds_Behind_Source=0</code> 可能只是应用线程追上了尚未接收完整的日志，NULL 也不能当成零。关键读可在评估写库余量后临时走写库，或按提交事务的 GTID 有界等待。若已经确认该事务在目标副本执行，继续检查应用缓存和读事务的旧快照。详细步骤见<a href="./mysql-11-replication.html">复制与读写分离</a>。</p>
+
+<h2 id="disk">磁盘快满 · 删了一半订单，为什么文件没缩小？</h2>
+<p>先分清哪个挂载点或配额耗尽，检查可用字节、可用 inode 和增长速率。假设只剩 30 GiB，近 10 分钟每分钟净增 2 GiB，按当前趋势只剩约 15 分钟。先暂停可推迟的导入、报表和建索引，争取扩容空间。磁盘已经紧张时，重建大表会需要额外空间，还可能加重故障。</p>
+<pre><code>-- 查看 InnoDB 表空间的文件大小与已分配空间。前后两次比较增长，另查日志和临时目录所在文件系统。
+SELECT NAME, SPACE_TYPE, FILE_SIZE, ALLOCATED_SIZE
+FROM information_schema.innodb_tablespaces
+ORDER BY ALLOCATED_SIZE DESC LIMIT 10;</code></pre>
+<ul>
+<li><strong>数据文件。</strong>DELETE 先标记记录，purge 清理后空间可在内部复用。独立表空间若确需收缩，可在有备份、有足够临时空间的窗口评估重建或 <code>OPTIMIZE TABLE</code>。共享表空间内部空闲通常不会直接还给操作系统。先查表实际使用的表空间。</li>
+<li><strong>binlog 与 relay log。</strong>找出日志增长的来源。清理 binlog 前核对所有副本，包括断线副本、订阅程序、归档与按时间点恢复所需的最早位置。通过受支持的日志管理操作处理。中继日志快速增长时先查应用线程为何跟不上。</li>
+<li><strong>undo、临时文件和其他日志。</strong>长快照可能拖住 purge，临时空间可能被排序、聚合、DDL 占用。先控制产生它们的工作负载。不要手工删除数据库正在管理的表空间、redo、undo 或复制日志文件。</li>
+</ul>
+<p>结束处置前，在可比流量下复查最早受影响的接口。订单成功率、超时数、借连接耗时、锁等待、复制积压和磁盘净增长都应回到可接受范围。对响应超时但提交结果未知的订单，按业务唯一号查询最终状态后再决定补偿，避免恢复后重复写入。</p>
+
+<h2 id="quiz">口述自测 · 现象、证据与恢复动作</h2>
+<details><summary>追问 1 · 慢日志一条也没有，能排除数据库问题吗？</summary><p>不能。确认日志开关、门槛和目的地，再查尚未结束的会话、锁等待和摘要增量。还要区分应用借连接的时间与数据库执行时间。</p></details>
+<details><summary>追问 2 · CPU 低、连接池满，应该先把池上限翻倍吗？</summary><p>先查连接持有者。如果新查询都排在等排他 MDL 的变更后面，增加连接只会增加等待者。核实排队变更和持锁事务，评估取消变更并结束遗留事务，再查借用延迟。</p></details>
+<details><summary>追问 3 · 当前没有等待边，为什么应用刚报 1213？</summary><p>死锁检测可能已经让一个事务回滚。按时间找最近死锁报告、错误日志和应用事务记录，画出此前的环。不能用事后的空视图否定已发生的冲突。</p></details>
+<details><summary>追问 4 · 删除历史订单后磁盘继续增长，下一步重建表吗？</summary><p>核对增长来自数据、undo、binlog、中继日志还是临时文件，检查 purge 和长事务。先保证余量，再评估实际表空间类型、重建收益与额外磁盘需求。删除本身也会生成日志。</p></details>
+<p>旧题复习 · <a href="./study-232-mysql.html#q-1407">如何证明锁范围过大</a> · <a href="./study-102-mysql.html#q-657">行锁和意向锁</a> · <a href="./study-112-mysql.html#q-712">大表操作</a> · <a href="./study-113-mysql.html#q-717">恢复演练</a></p>
+<p>MySQL 8.4 资料 · <a href="https://dev.mysql.com/doc/refman/8.4/en/slow-query-log.html">慢查询日志</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/performance-schema-statement-summary-tables.html">语句摘要</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/sys-innodb-lock-waits.html">数据锁等待</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/sys-schema-table-lock-waits.html">元数据锁等待</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/innodb-error-handling.html">回滚范围</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/show-replica-status.html">副本状态</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/innodb-file-per-table-tablespaces.html">独立表空间</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/purge-binary-logs.html">日志清理边界</a></p>
+<hr>
+<p><a href="./mysql-09-optimization.html">← 09 SQL 优化</a> · <a href="./mysql-00-guide.html">复习地图</a> · <a href="./mysql-11-replication.html">11 复制与读写分离 →</a></p>

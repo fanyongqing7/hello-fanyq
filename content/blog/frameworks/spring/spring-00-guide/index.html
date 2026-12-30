@@ -1,0 +1,101 @@
+<!--
+title: Spring 复习地图｜12 个核心专题、源码实验与 7 天冲刺
+date: 2026-12-23
+summary: 从一笔订单出发，按面试追问复习 IoC、Bean 生命周期、三级缓存、AOP、事务、MVC 和 Spring Boot。附 12 个可独立运行的实验、7 天计划、六条口述路线和一场模拟面试。
+tags: [Java, Spring, Spring Boot, 学习路线, 源码]
+-->
+<p>“库存不足抛出运行时异常，下单方法 catch 住了。订单到底会不会落库？”如果你已经准备好回答“会”，再加一个条件。库存方法刚从当前类移到另一个 Spring Bean，传播行为仍是默认值。现在答案变了吗？</p>
+<p>这套复习笔记围绕一笔订单展开。每篇开头有一段<strong>30 秒回答</strong>，中间沿源码找证据，用一个独立实验检验推断，最后是可以逐题展开的递进追问。准备面试时先看题，合上答案自己讲。遇到说不清的环节，再回到相应的代码和图。</p>
+<p><strong><a href="#calendar">12 篇目录与 7 天计划</a></strong>　<a href="#lab">实验准备</a>　<a href="#review">考前口述</a>　<a href="#project">模拟面试</a></p>
+
+<h2 id="map">把启动时和请求时分开画</h2>
+<a href="./images/route.svg" target="_blank" rel="noopener"><img src="./images/route.svg" alt="启动时看配置、依赖和代理。请求时看 MVC、事务和消息投递。第 05 篇 AOP 连接两条时间线。"></a>
+<p>第一次画图，只画启动过程。启动类在哪个包？哪些配置进入容器？容器为控制器注入的订单服务究竟是什么对象？第二次在图上用另一种颜色描出一次真实请求。沿着控制器的引用进入服务，标出哪些调用经过代理，在哪个线程、哪条连接上执行了哪些 SQL，哪一步之后才能告诉用户下单成功。</p>
+<p>回到开头的题，先固定普通 Spring 代理、同一线程、同一 JDBC 事务管理器、外层下单方法从代理进入、默认回滚规则、数据库自身没有报错。先改变调用路径，再改变内层传播行为。</p>
+<table>
+<thead><tr><th>库存方法的位置</th><th>谁先看到异常</th><th>外层捕获并正常返回后</th></tr></thead>
+<tbody>
+<tr><td>同一个对象，直接通过 this 调用</td><td>下单方法自己的 catch。没有新增的内层事务拦截</td><td>若没有其他回滚标记，外层可能把先前写入的订单提交</td></tr>
+<tr><td>另一 Bean 的事务代理，使用 REQUIRED</td><td>异常先穿过内层拦截器，参与的共享事务被标记为只能回滚</td><td>外层提交时回滚，并可能收到 UnexpectedRollbackException</td></tr>
+<tr><td>另一 Bean 的事务代理，使用 REQUIRES_NEW</td><td>内层拦截器回滚独立事务，随后恢复外层</td><td>外层可以继续提交。若业务要求订单与库存一起成败，这个结果仍有问题</td></tr>
+</tbody>
+</table>
+<p>面试官继续问“怎么修”，先复述业务约束。库存失败必须撤销订单，就让整个下单用例在同一事务中失败，把异常转换为响应的工作移到事务边界外。若必须保留一条失败审计，再单独讨论它的独立提交、连接占用和重复写入。先做<a href="./spring-07-rollback.html#experiment">四轮回滚实验</a>，用<a href="./spring-06-transactions.html#inverse">内层失败的对照表</a>推演第三种情况。再把内外两层的成败对调，做<a href="./spring-06-transactions.html#experiment">审计实验</a>。</p>
+
+<h2 id="calendar">12 篇目录与 7 天冲刺计划</h2>
+<p>按每天约两小时安排。第一轮对着题干口述，第二轮看图和源码，第三轮运行实验，最后重新回答当天最卡的一问。<strong>P0</strong> 要能脱稿画流程、举反例、回答连续追问。<strong>P1</strong> 至少能解释职责和常见故障。若简历重点写了某项技术，把对应章节提前。</p>
+<h3 id="container">第 1～2 天 · 容器交给调用方的到底是谁？</h3>
+<table>
+<thead><tr><th>日期</th><th>主题与关键问题</th><th>自测</th></tr></thead>
+<tbody>
+<tr><td>1 · P1</td><td><a href="./spring-01-architecture.html"><strong>01 Spring、MVC 与 Boot 的职责</strong></a><br><a href="./spring-01-architecture.html#layers">没有控制器，夜间批处理能否复用报价服务？</a></td><td><a href="./spring-01-architecture.html#experiment">双容器</a> · <a href="./spring-01-architecture.html#quiz">追问</a></td></tr>
+<tr><td>1 · P0</td><td><a href="./spring-02-ioc.html"><strong>02 IoC、DI 与作用域</strong></a><br><a href="./spring-02-ioc.html#selection">两个仓库，单值注入和集合注入各选谁？</a></td><td><a href="./spring-02-ioc.html#experiment">仓库选择</a> · <a href="./spring-02-ioc.html#quiz">追问</a></td></tr>
+<tr><td>1 · P0</td><td><a href="./spring-03-lifecycle.html"><strong>03 Bean 生命周期</strong></a><br><a href="./spring-03-lifecycle.html#callbacks">构造器、Setter、初始化和代理按什么次序出现？</a></td><td><a href="./spring-03-lifecycle.html#experiment">回调顺序</a> · <a href="./spring-03-lifecycle.html#quiz">追问</a></td></tr>
+<tr><td>2 · P0</td><td><a href="./spring-04-circular.html"><strong>04 循环依赖与三级缓存</strong></a><br><a href="./spring-04-circular.html#identity">依赖方拿到的早期引用和最终代理能否相同？</a></td><td><a href="./spring-04-circular.html#experiment">早期引用</a> · <a href="./spring-04-circular.html#quiz">追问</a></td></tr>
+<tr><td>2 · P0</td><td><a href="./spring-05-aop.html"><strong>05 AOP、动态代理与拦截器链</strong></a><br><a href="./spring-05-aop.html#self">为什么扣库存两次，切面只记到一次？</a></td><td><a href="./spring-05-aop.html#experiment">两种代理</a> · <a href="./spring-05-aop.html#quiz">追问</a></td></tr>
+</tbody>
+</table>
+<p><strong>过关标准</strong>　用不同符号标出定义、目标实例和代理。解释移到构造器里会改变哪一步，换成类代理又有哪些问题照旧。</p>
+<h3 id="transaction">第 3～4 天 · 两个方法究竟提交几次？</h3>
+<table>
+<thead><tr><th>日期</th><th>主题与关键问题</th><th>自测</th></tr></thead>
+<tbody>
+<tr><td>3 · P0</td><td><a href="./spring-06-transactions.html"><strong>06 事务原理、传播行为与隔离</strong></a><br><a href="./spring-06-transactions.html#propagation">外层撤销，哪些审计记录还能保留？</a></td><td><a href="./spring-06-transactions.html#experiment">连接与保存点</a> · <a href="./spring-06-transactions.html#quiz">追问</a></td></tr>
+<tr><td>4 · P0</td><td><a href="./spring-07-rollback.html"><strong>07 事务失效与异常排查</strong></a><br><a href="./spring-07-rollback.html#rollback-only">为什么同一个 catch 产生两种提交结果？</a></td><td><a href="./spring-07-rollback.html#experiment">四轮写库</a> · <a href="./spring-07-rollback.html#quiz">追问</a></td></tr>
+</tbody>
+</table>
+<p><strong>过关标准</strong>　分别预测调用方收到的异常、订单表行数、审计表行数。再做<a href="./study-234-spring.html#q-1409">独立事务耗尽连接池</a>，说明资源不足时为什么连内层 SQL 都可能没发出。</p>
+<h3 id="web">第 5 天 · 请求到达哪一层，事件在哪个线程处理？</h3>
+<table>
+<thead><tr><th>日期</th><th>主题与关键问题</th><th>自测</th></tr></thead>
+<tbody>
+<tr><td>5 · P1</td><td><a href="./spring-08-mvc.html"><strong>08 Spring MVC 请求处理</strong></a><br><a href="./spring-08-mvc.html#errors">两次 400，怎样判断哪次进入了控制器？</a></td><td><a href="./spring-08-mvc.html#experiment">请求重放</a> · <a href="./spring-08-mvc.html#quiz">追问</a></td></tr>
+<tr><td>5 · P1</td><td><a href="./spring-09-extensions.html"><strong>09 常用注解、扩展点、事件与异步</strong></a><br><a href="./spring-09-extensions.html#events">订单回滚后为什么还发出了成功通知？</a></td><td><a href="./spring-09-extensions.html#experiment">三笔订单</a> · <a href="./spring-09-extensions.html#quiz">追问</a></td></tr>
+</tbody>
+</table>
+<p><strong>过关标准</strong>　给出请求、方法、事务、线程四种边界各自能看到的证据。解释“拦截器已放行”和“监听器被调用”分别还缺哪一步。</p>
+<h3 id="boot">第 6～7 天 · 从启动排障到完整项目复盘</h3>
+<table>
+<thead><tr><th>日期</th><th>主题与关键问题</th><th>自测</th></tr></thead>
+<tbody>
+<tr><td>6 · P0</td><td><a href="./spring-10-autoconfiguration.html"><strong>10 Spring Boot 自动配置</strong></a><br><a href="./spring-10-autoconfiguration.html#conditions">两个名字不同，为什么默认 Bean 仍然消失？</a></td><td><a href="./spring-10-autoconfiguration.html#experiment">条件报告</a> · <a href="./spring-10-autoconfiguration.html#quiz">追问</a></td></tr>
+<tr><td>6 · P1</td><td><a href="./spring-11-startup.html"><strong>11 Spring Boot 启动与停机</strong></a><br><a href="./spring-11-startup.html#tomcat">端口已通、Started 和 Ready 差几步？</a></td><td><a href="./spring-11-startup.html#experiment">事件顺序</a> · <a href="./spring-11-startup.html#quiz">追问</a></td></tr>
+<tr><td>7 · P0</td><td><a href="./spring-12-scenarios.html"><strong>12 订单故障复盘与综合场景</strong></a><br><a href="./spring-12-scenarios.html#outbox">同一个事件到达两次，如何只入账一次？</a></td><td><a href="./spring-12-scenarios.html#experiment">失败重投</a> · <a href="./spring-12-scenarios.html#quiz">追问</a></td></tr>
+</tbody>
+</table>
+<p><strong>过关标准</strong>　区分配置候选、Bean 定义和可用实例，能解释一条已提交订单从发出消息到积分入账之间的失败窗口。</p>
+
+<h2 id="lab">实验准备 · 一份依赖，十二个单文件</h2>
+<p>准备 JDK 17 和 Maven 3.9，在一个空目录下载 <a href="./files/pom.xml" download="pom.xml">pom.xml</a>，文件名保持不变。本地打开博客时，浏览器可能直接显示 XML 或 Java 源码。此时可右键点击原文中的附件链接，选择“链接另存为”，保留原扩展名。下面的命令把实验所需的 Jar 收集到当前目录的 <code>lib</code>，首次缺少依赖时需要访问 Maven 仓库。目录只用于练习，避免与已有项目或不同版本的库混放。</p>
+<pre><code>mvn -B org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies -DoutputDirectory=lib</code></pre>
+<p>选择任意一篇，下载实验区的 Java 文件，放在 pom.xml 旁边。比如先下载<a href="./spring-05-aop.html#experiment">第 05 篇的 ProxyRoute.java</a>，在同一目录运行下面这一行。其他章节只需换文件名，互相不依赖。</p>
+<pre><code>java -cp "lib/*" ProxyRoute.java</code></pre>
+<p>看到 JDK 和 CGLIB 两行输出后，分别数一下真实扣库次数和通知执行次数。若出现 <code>package org.springframework… does not exist</code>，先检查当前目录下的 lib 是否已有 Jar，再确认命令使用的是完整 JDK。若启动时出现 <code>NoSuchMethodError</code>，检查是否混入另一套版本。所有实验都带结果检查，字段或调用顺序与预期不符会报告失败。</p>
+<p>源码和实验固定在 Spring Framework 6.2.15、Spring Boot 3.4.13。事务实验使用进程内 H2 2.3.232，MVC 使用 MockMvc，消息投递使用本地模拟，启动实验明确关闭 Web 模式。无需启动服务器、外部数据库或消息队列。这里能验证代理边界、事务结果和事件次序。涉及生产数据库锁行为、网络传输以及真实连接池容量时，需要结合目标环境另作判断。</p>
+
+<h2 id="review">考前只剩一小时，按六条追问路线口述</h2>
+<p>每条留十分钟。先用半分钟给结论，再画路径、改一个条件、说出验证方法。只有说不下去时才点开链接。优先补能改变结论的遗漏。</p>
+<ol>
+<li><strong>对象装配</strong>　<a href="./spring-02-ioc.html#definition">定义怎样变成实例</a> → <a href="./spring-03-lifecycle.html#source">构造、注入、初始化</a> → <a href="./spring-03-lifecycle.html#extension">改定义和包装实例各找谁</a>。</li>
+<li><strong>循环依赖</strong>　<a href="./spring-04-circular.html#source">何时能暴露引用</a> → <a href="./spring-04-circular.html#identity">谁拿到了早期代理</a> → <a href="./spring-04-circular.html#quiz">两个构造器互相等待会怎样</a>。</li>
+<li><strong>调用增强</strong>　<a href="./spring-05-aop.html#proxy">代理类型如何选</a> → <a href="./spring-05-aop.html#source">拦截器怎样推进</a> → <a href="./spring-05-aop.html#order">成功日志是否早于提交</a>。</li>
+<li><strong>事务结果</strong>　<a href="./spring-06-transactions.html#source">谁持有连接</a> → <a href="./spring-06-transactions.html#isolation">谁决定隔离级别</a> → <a href="./spring-07-rollback.html#rules">异常走到哪里才触发回滚规则</a>。</li>
+<li><strong>请求与通知</strong>　<a href="./spring-08-mvc.html#dispatch">分派与参数解析</a> → <a href="./spring-08-mvc.html#layers">三层拦截的范围</a> → <a href="./spring-09-extensions.html#async">切换线程后留下什么</a>。</li>
+<li><strong>启动与可用性</strong>　<a href="./spring-11-startup.html#refresh">容器刷新</a> → <a href="./spring-10-autoconfiguration.html#diagnosis">定位没出现的客户端</a> → <a href="./spring-11-startup.html#slow">启动慢的时间花在哪</a>。</li>
+</ol>
+
+<h2 id="project">模拟面试 · 订单成功，为什么用户仍然投诉？</h2>
+<p>假设接口承诺订单和库存同时落库，赠送的 100 积分允许稍后到账。面试官每轮只给你一条新证据。每次先说还需要看什么，再展开参考思路。</p>
+<details><summary>第一轮 · 客户端超时重试，两条请求日志，同一个用户，能证明重复下单吗？</summary>
+<p>先找稳定的业务请求号，再比对两次请求的载荷、提交结果及最终订单行数。两次到达不等于两次提交。若同一意图共用幂等键，可给键加唯一约束，重复时验证业务参数是否一致，返回可确认的既有结果。把用户 ID 单独当作幂等键会误伤正常的第二单。</p></details>
+<details><summary>第二轮 · 只有一条订单，库存没扣。服务有事务注解，下一步看什么？</summary>
+<p>先核对扣减语句影响了几行。带库存下限的更新可能返回零行而没有抛异常，程序仍走提交路径。再查调用是否经过代理、两个写操作是否属于同一资源事务、异常有没有穿过事务边界。复现时让库存刚好不足，检查订单和库存两个最终值。</p></details>
+<details><summary>第三轮 · 订单与库存一致，日志显示事件已发布，为什么积分一条都没有？</summary>
+<p>“已发布”可能只代表 JVM 内调用过发布器。区分事务提交、监听器执行、消息持久确认、消费端提交四个时点。在同一数据库事务里保存订单和待发事件，进程恢复后还可重试。按事件号先查待发状态，再查消费者记录，避免直接补发导致第二次入账。</p></details>
+<details><summary>第四轮 · 中继收不到确认，于是又发一次，如何保证只加 100 分？</summary>
+<p>重试沿用原事件号。消费端在同一事务里写去重记录和积分变更，用唯一约束仲裁竞争。若发现重复，确认原记录的订单号和分值一致，再把它视为已处理。换成先查后写、分别提交，会留下两个消费者都读到“尚未处理”的窗口。可跑<a href="./spring-12-scenarios.html#experiment">第 12 篇的重投实验</a>验证。</p></details>
+<details><summary>第五轮 · 发布后响应突然变慢，怎样区分连接池等待和异步任务堆积？</summary>
+<p>按同一次请求串起入口时间、取连接等待、SQL 耗时、事务结束、任务入队与实际开始时间。连接池活跃数到顶且有等待者时，再看线程是否持有外层连接申请第二条连接。任务排队增长时，核对工作线程、拒绝策略和调用方是否在同步等 Future。最后只改变一个条件复测，连同业务正确性一起验收。</p></details>
+<p>复盘时写下三句话。<strong>我原来怎么判断？哪条证据改变了结论？如果再换一个条件，我准备怎样验证？</strong> 把练习场景替换成自己真实做过的项目，明确说明自己负责的环节、实际观察到的结果和仍未验证的假设。</p>
+<hr>
+<p><a href="./spring-01-architecture.html">从 01 开始 →</a>　<a href="./category-interview.html#topic-spring">站内 Spring 题库</a>　<a href="./category-interview.html#topic-spring-boot">站内 Spring Boot 题库</a></p>

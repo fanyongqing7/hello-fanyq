@@ -1,0 +1,108 @@
+<!--
+title: MySQL 面试自测｜30 分钟推演订单、库存、慢查询与故障切换
+date: 2026-12-23
+summary: 五轮连续追问，每轮 6 分钟，先给场景再改变一个条件。用执行计划、事务时间线和恢复证据检查答案，按失分点跳回复习章节。
+tags: [MySQL, Java, 面试自测]
+topic: mysql
+-->
+<p><a href="./mysql-00-guide.html">15 个专题与 14 天复习计划</a> · <a href="./mysql-14-sql.html">十道手写 SQL</a> · <a href="#score">评分与复盘</a></p>
+<p>假设你正在维护一个 Java 订单服务，数据库为 MySQL 8.4、InnoDB，主库写入，副本承担读请求。以下数据都是推演用的假设。每轮先读题，口述 30 秒，再用两分钟画出关键步骤，剩余时间回答追问并核对。每轮有四个评分点，各 1 分。</p>
+
+<h2 id="read">第一轮 · 每页只取 20 条，为什么要读十万条？</h2>
+<p>订单表主键为 id，另有索引 <code>(user_id, status, created_at, id)</code>。接口按用户和状态查订单，按创建时间和 ID 倒序。用户 42 翻到第 5,001 页，数据库执行了 <code>LIMIT 100000, 20</code>，还要返回订单金额。</p>
+<ol>
+<li>从借连接开始，说明数据库如何找出这一页。这个索引能省掉哪些工作？</li>
+<li>不能增加索引，前端改成“下一页”，请写出续查条件。</li>
+<li>如果允许跨所有状态查询，原来的有序性还在吗？如何验证？</li>
+</ol>
+<details><summary>核对第一轮 · 扫描量、回表、游标、验证</summary>
+<ol>
+<li>连接池排队和数据库执行分开计时。用户和状态固定时可按索引反向扫描，OFFSET 仍须跳过前面的合格记录。返回 20 行不代表只访问 20 行。</li>
+<li>二级索引不含金额，需要取聚簇记录。大偏移若必须保留，可先取窄索引中的目标 ID，再关联取详情并按原顺序输出，核对执行计划。</li>
+<li>保留原过滤，在同一数据与排序口径下用上一页末尾的时间、ID 继续。时间字段非空，ID 唯一。</li>
+<li>不限定状态时，各状态段独立按时间排。对照执行计划中的扫描、排序、实际行数与耗时。若列表频繁跨状态，再评估以用户和时间开头的索引。</li>
+</ol>
+<pre><code>-- 参数依次为用户、状态、末行时间两次、末行 ID。仅适用于继续向后翻页。
+SELECT id, created_at, amount FROM orders
+WHERE user_id = ? AND status = ?
+  AND (created_at &lt; ? OR (created_at = ? AND id &lt; ?))
+ORDER BY created_at DESC, id DESC LIMIT 20;</code></pre>
+<p>回练 · <a href="./mysql-02-execution.html#path">请求路径</a> · <a href="./mysql-04-indexes.html#left-prefix">索引顺序</a> · <a href="./mysql-09-optimization.html#pagination">深分页</a></p></details>
+
+<h2 id="commit">第二轮 · 收到支付，提交连接却断开了</h2>
+<p>回调验签通过，服务在一个事务中写支付流水、更新订单。调用 commit 时连接断开，渠道马上重试。库上开启 binlog，假设本地存储能可靠执行刷盘请求。</p>
+<ol>
+<li>此时能直接告诉用户支付失败吗？三种日志各能说明什么？</li>
+<li>若崩溃时事务处于 prepare，binlog 中已有完整事务，如何恢复？</li>
+<li>重试使用同一流水号，但金额不同，怎么处理？</li>
+</ol>
+<details><summary>核对第二轮 · 未知结果、日志、恢复、幂等</summary>
+<ol>
+<li>断连只说明没有拿到确认。查询权威流水或向渠道查单，结果未定时标为处理中，避免再次扣款。</li>
+<li>undo 支撑回滚和历史版本，redo 保护页修改的崩溃恢复，binlog 记录可用于复制与按时间点恢复的变更。提交无需同步写回所有脏页。</li>
+<li>普通内部两阶段提交恢复时，持久化的已准备事务若在有效 binlog 中找到完整的对应事务，则完成提交。找不到相应提交依据则回滚。要区分日志写入、持久化和客户端确认。</li>
+<li>渠道和流水号构成唯一业务键。重复时核对商户、订单、币种、金额与原结果，不一致要拒绝并查证。成功更新和后续待发事件可同事务落库。</li>
+</ol>
+<p>回练 · <a href="./mysql-08-logs.html#recovery">宕机推演</a> · <a href="./mysql-13-design.html#keys">唯一约束</a> · <a href="./mysql-15-scenarios.html#payment">重复支付通知</a></p></details>
+
+<h2 id="concurrency">第三轮 · 最后一件货，被两个用户同时看见</h2>
+<p>A、B 使用 RR，各自显式开始事务并普通查询同一行，均看到库存为 1。A 先执行条件扣减至 0，B 随后发起相同更新。条件为主键等值且数量大于 0。</p>
+<ol>
+<li>A 未提交时，B 的 UPDATE 会怎样？换成普通查询会怎样？</li>
+<li>A 提交后 B 会更新几行？如果 A 回滚呢？</li>
+<li>订单同时包含两种商品，A、B 按相反顺序扣减，可能发生什么？</li>
+</ol>
+<details><summary>核对第三轮 · 快照、等待、重新判断、死锁</summary>
+<ol>
+<li>两个普通查询各自建立一致性视图，没有预留库存。B 之后的普通一致性读可沿旧版本看到 1。</li>
+<li>更新需要竞争同一索引记录的排他锁。A 未结束时，B 通常等待，另有超时或死锁失败的可能。</li>
+<li>A 提交后 B 判断当前数量不足，影响 0 行。A 回滚则库存恢复，若无其他竞争 B 可成功。必须检查影响行数，并用业务唯一键防重复下单。</li>
+<li>相反顺序可能形成等待环。固定访问顺序，缩短事务。受害事务回滚后，在幂等前提下有界重试整个事务，并记录死锁涉及的索引和语句。</li>
+</ol>
+<p>回练 · <a href="./mysql-05-transactions.html#lost-update">条件更新</a> · <a href="./mysql-06-mvcc.html#visibility">可见性</a> · <a href="./mysql-07-locks.html#deadlock">复现等待环</a></p></details>
+
+<h2 id="incident">第四轮 · 数据库 CPU 不高，接口却大面积超时</h2>
+<p>某次上线前，连接 17 开启事务并查询了 orders，随后一直空闲。连接 23 正在给 orders 加字段，显示等待元数据锁。之后普通查单也开始排队，应用连接池满了。</p>
+<ol>
+<li>第一条应该查什么？为什么一个 Sleep 连接也值得关注？</li>
+<li>扩大连接池、给订单加索引、取消排队中的变更，哪种措施更贴近现有证据？</li>
+<li>如果观察到的其实是行锁等待，你会换哪组证据？</li>
+</ol>
+<details><summary>核对第四轮 · 定位、证据、处置、复测</summary>
+<ol>
+<li>从请求耗时拆分到借连接与数据库等待，检查长事务、连接池持有时长和上线时间线。空闲连接仍可能有未结束的事务。</li>
+<li>在 metadata_locks 或 sys.schema_table_lock_waits 中核对 orders 的持有者和等待者。长事务持有 MDL，等待独占锁的 DDL 可能令后来的查询排队。行锁等待另查 data_lock_waits 和 data_locks。</li>
+<li>确认变更仍在等待并评估影响后，可按变更流程撤销该请求，协调持有者结束事务。不要无依据地强停会话，长事务回滚也需要时间。</li>
+<li>确认等待队列、连接池等待和接口高分位延迟回落。重做变更前检查长事务、验证 DDL 算法和锁要求，约束元数据锁等待时间。</li>
+</ol>
+<p>回练 · <a href="./mysql-10-diagnostics.html#mdl">DDL 排队</a> · <a href="./study-232-mysql.html#q-1407">更新阻塞</a> · <a href="./study-234-spring.html">Spring 连接池案例</a></p></details>
+
+<h2 id="scale">第五轮 · 一亿订单，刚付完款却查不到</h2>
+<p>订单主库已确认提交。确认页偶尔显示待支付，刷新后恢复。团队准备按 user_id 分成八个库。客服只能拿到订单号，运营还要跨用户翻页。</p>
+<ol>
+<li>至少提出三种可验证的解释，如何区分？</li>
+<li>改为半同步复制，确认页一定能立即读到吗？</li>
+<li>拆成八库能解决什么？如何保证客服能查单、迁移可回退？</li>
+</ol>
+<details><summary>核对第五轮 · 数据来源、复制语义、路由、迁移</summary>
+<ol>
+<li>对照同一笔订单的主库新事务、副本已应用进度、应用缓存版本和当前会话快照。先确认读的是哪个实例、哪个分片以及哪个订单。</li>
+<li>副本确认接收不等于已应用。对必须读到自己写入的请求，可读主库新事务，或在有对应 GTID 的情况下限时等待副本应用，超时按约定回退。</li>
+<li>先测容量、写入和维护瓶颈。只读陈旧不会因拆库自然消失。按用户分片有利于用户订单列表，客服则需要订单号路由或映射，运营跨库排序要明确归并与一致性成本。</li>
+<li>从一致快照回填并衔接增量，核验条数、金额与关键状态。切写要隔离旧写者。新库接受写入后，回退前必须处理新增数据，不能只改路由。</li>
+</ol>
+<p>回练 · <a href="./mysql-11-replication.html#gtid">复制进度</a> · <a href="./mysql-12-sharding.html#migration">扩容回退</a> · <a href="./mysql-15-scenarios.html#projections">缓存和搜索</a></p></details>
+
+<h2 id="score">复盘 · 哪一个条件让原答案失效？</h2>
+<p>每轮按展开后的四点自评。说出结论并能解释依据才得分。总分 20，仅用于安排复习顺序。优先重练得分最低的一轮。</p>
+<table>
+<thead><tr><th>每轮分数</th><th>下次练什么</th></tr></thead>
+<tbody>
+<tr><td>0–1</td><td>回读对应章节，手画索引、时间线或调用路径，先用自己的话解释一遍。</td></tr>
+<tr><td>2–3</td><td>保留原题，只改一个条件，例如回滚、读副本、丢失响应。写出新结论和验证办法。</td></tr>
+<tr><td>4</td><td>隔两天脱稿重答，替换成真实项目案例。没有生产经验时，清楚区分实验、推演与亲历。</td></tr>
+</tbody>
+</table>
+<p>加试 · <a href="./mysql-14-sql.html#latest">同秒两笔订单怎样选最新一条</a> · <a href="./mysql-14-sql.html#retention">次日留存如何避免重复计数</a></p>
+<hr>
+<p><a href="./mysql-00-guide.html#calendar">回到 14 天计划</a> · <a href="./category-interview.html#topic-mysql">继续原有 MySQL 题库</a></p>

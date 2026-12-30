@@ -1,0 +1,57 @@
+<!--
+title: InnoDB MVCC 实现原理
+date: 2026-12-22
+summary: 什么是 MVCC？它解决的核心问题是什么？
+tags: [数据库, MySQL]
+topic: mysql
+-->
+
+<h2 id="q-688">什么是 MVCC？它解决的核心问题是什么？</h2>
+
+<p><strong>解答：</strong>MVCC（多版本并发控制）让不同事务可以读到同一行的不同版本。InnoDB 的一致性读根据聚簇记录中的事务标识和 Read View 判断可见性，必要时沿回滚指针从 Undo 还原历史版本。普通快照读通常无需等待写者释放记录锁，读写之间的阻塞因此减少。并发写同一条记录仍需锁协调。</p>
+
+<p><strong>追问：</strong>MVCC 与乐观锁是同一个概念吗？</p>
+
+<p><strong>追问解答：</strong>不是。MVCC 保存多个已提交/未提交版本并按读视图提供一致性读，主要减少读写互阻；乐观锁用版本号/条件更新检测写写冲突，失败后重试或报错。MySQL 的 MVCC 不会自动阻止“先读再按旧值覆盖”类业务丢失更新，需原子 SQL、锁或显式版本检查。</p>
+
+<h2 id="q-689">一致性非锁定读和锁定读分别指什么？</h2>
+
+<p><strong>解答：</strong>在 InnoDB 的 RC、RR 下，普通 <code>SELECT</code> 通常执行<strong>一致性非锁定读</strong>，根据读视图选择可见版本。<code>SELECT … FOR SHARE</code> 和 <code>SELECT … FOR UPDATE</code> 是锁定读，在当前记录上请求相应的锁，遇到冲突可能等待。<code>UPDATE</code>、<code>DELETE</code> 也需要在当前记录上判断修改条件并加锁。<code>INSERT</code> 还涉及插入意向和唯一性检查等规则。</p>
+
+<p><strong>追问：</strong>SERIALIZABLE 下普通 SELECT 会变成锁定读吗？</p>
+
+<p><strong>追问解答：</strong>InnoDB SERIALIZABLE 在非自动提交事务中，普通 SELECT 通常按共享锁定读处理，以防并发写导致不可串行化；自动提交的只读单语句情况可能有优化。锁行为受版本与 SQL 形态影响，检查实际隔离级别与 performance_schema 锁记录；代价是更多阻塞和死锁。</p>
+
+<h2 id="q-690">InnoDB 为每行数据加了哪些隐藏字段？</h2>
+
+<p><strong>解答：</strong>聚簇记录中，<code>DB_TRX_ID</code>（6 字节）标识最后插入或修改记录的事务，删除标记也算一次修改。<code>DB_ROLL_PTR</code>（7 字节）指向撤销记录，用于回溯。首次插入之前没有旧版本。只有表缺少主键和合适的全列非空唯一索引，InnoDB 需要自动生成聚簇索引时，才使用 <code>DB_ROW_ID</code>（6 字节）作为行标识。</p>
+
+<p><strong>追问：</strong>为什么行删除不直接物理删除？</p>
+
+<p><strong>追问解答：</strong>InnoDB 为 MVCC 与事务回滚先把记录标记为删除并保留 undo/旧版本，使活跃快照仍能看到历史，提交后由 purge 在安全时机物理清理。立即移除会破坏旧事务读取和崩溃恢复；因此大量删除后的文件空间未必立刻归还操作系统。</p>
+
+<h2 id="q-691">ReadView 里有哪些字段？可见性判断算法是怎样的？</h2>
+
+<p><strong>解答：</strong><code>m_creator_trx_id</code> 标识视图创建者。<code>m_ids</code> 保存视图建立时其他活跃读写事务的 ID。<code>m_low_limit_id</code> 是当时尚未分配的事务 ID 起点，<code>m_up_limit_id</code> 取活跃集合最小值，集合为空时等于前者。先判断是否为<strong>本事务自己的写入，自己的版本可见</strong>。其他版本的 <code>DB_TRX_ID</code> 小于 <code>m_up_limit_id</code> 则可见，大于等于 <code>m_low_limit_id</code> 则不可见。中间区间内，只要不在活跃集合中就可见。不可见时沿 <code>DB_ROLL_PTR</code> 回溯，若没有可见版本，或首个可见版本已标记删除，就没有这行。参见<a href="./mysql-06-mvcc.html#visibility">版本链推演</a>。</p>
+
+<p><strong>追问：</strong>为什么 m_ids 能用二分查找？</p>
+
+<p><strong>追问解答：</strong>若指 ReadView 的活跃事务 ID 列表，某些源码实现中 ID 以有序形式维护，可用二分/范围边界优化查找；但具体容器、排序与查找算法随 MySQL 版本变化。核心可见性规则是小于低水位可见、大于等于高水位不可见，中间需判断是否在活跃集合，别把二分当 MVCC 的本质。</p>
+
+<h2 id="q-692">RC 和 RR 都用了 MVCC，为什么只有 RR 能实现可重复读？</h2>
+
+<p><strong>解答：</strong>在同一事务内，RC 每次<strong>一致性读</strong>使用新视图，能读到两次查询之间其他事务提交的变化。RR 默认在首次 InnoDB 一致性读建立视图，后续一致性读复用它。也可在 RR 下用 <code>START TRANSACTION WITH CONSISTENT SNAPSHOT</code> 提前建立视图。锁定读不受这份旧快照限制，本事务自己的写入也可见。参见<a href="./mysql-06-mvcc.html#experiment">双会话对照实验</a>。</p>
+
+<p><strong>追问：</strong>RR 下如果事务一直不提交，ReadView 会不会导致读到很旧的数据？</p>
+
+<p><strong>追问解答：</strong>会。RR 一致性读通常在首次普通 SELECT 建立视图并在事务内复用，长事务后续普通 SELECT 看不到其他事务后来提交的更新。它还阻碍旧版本 purge。需缩短事务、避免在事务里做人机等待；若必须读最新数据，按语义使用当前读或新事务。</p>
+
+<h2 id="q-693">RR 下 MVCC 和 Next-Key Lock 是怎么配合防止幻读的？</h2>
+
+<p><strong>解答：</strong>同一 RR 事务中，重复<strong>一致性读</strong>复用读视图，因此看不到其他事务在建立快照后新插入的行。若一开始就用 <code>SELECT … FOR UPDATE</code> 或 <code>FOR SHARE</code> 锁定范围，引擎通常通过<strong>临键锁与间隙锁</strong>保护索引扫描涉及的范围，阻止其他事务在其中插入。先做快照读，后改用锁定读，可能看到后来提交的新行。实际范围还取决于索引与访问路径，参见<a href="./mysql-07-locks.html#matrix">加锁对照表</a>。</p>
+
+<p><strong>追问：</strong>唯一索引等值查询还会加间隙锁吗？</p>
+
+<p><strong>追问解答：</strong>在 InnoDB RR 下，命中已存在的完整唯一键等值记录时通常只需记录锁，不必锁前后间隙；若记录不存在、只匹配复合唯一索引的一部分、走范围条件或发生特殊冲突，仍可能有间隙/next-key 锁。以实际执行计划和锁监控确认，不能只看“有唯一索引”。</p>
+
+<p><a href="./study-000-overview.html">专题目录</a> · <a href="./study-240-references.html">资料来源与版权说明</a></p>

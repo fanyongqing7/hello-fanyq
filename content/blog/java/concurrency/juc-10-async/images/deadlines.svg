@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="584" viewBox="0 0 720 584" role="img" aria-labelledby="title desc">
+  <title id="title">CompletableFuture 两类完成竞争</title>
+  <desc id="desc">源 A 先失败，anyOf 随之异常完成。源 B 完成时，allOf 才异常完成。直接对源设超时会占用它的结果槽，给副本设超时允许源稍后正常写入。</desc>
+  <rect width="720" height="584" rx="20" fill="#fffaf1"/>
+  <g font-family="'PingFang SC','Microsoft YaHei',sans-serif" fill="#183153" font-size="22">
+    <text x="28" y="44" font-size="26" font-weight="700">完成条件 · 哪个阶段先结束？</text>
+    <text x="689" y="44" text-anchor="end" font-size="20">时间向右 →</text>
+    <!-- 两条竖线对齐源阶段的完成事件，组合阶段用实心圆标出完成点。 -->
+    <path d="M345 94V290 M586 94V290" stroke="#a3afb7" stroke-width="2" stroke-dasharray="6 6"/>
+    <g font-weight="600" text-anchor="middle">
+      <text x="170" y="85">注册</text><text x="345" y="85" fill="#a33c17">A 失败</text><text x="586" y="85" fill="#087f74">B 成功</text>
+    </g>
+    <text x="30" y="130">A</text><text x="30" y="180">B</text>
+    <text x="30" y="230">anyOf</text><text x="30" y="280">allOf</text>
+    <path d="M170 101V290" stroke="#183153" stroke-width="2"/>
+    <path d="M170 122H345 M170 172H586 M170 222H345 M170 272H586" stroke="#183153" stroke-width="5"/>
+    <g fill="#bc4b20">
+      <circle cx="345" cy="122" r="9"/><circle cx="345" cy="222" r="9"/><circle cx="586" cy="272" r="9"/>
+      <text x="366" y="130">异常</text><text x="366" y="230">异常</text><text x="608" y="280">异常</text>
+    </g>
+    <circle cx="586" cy="172" r="9" fill="#087f74"/><text x="608" y="180" fill="#087f74">正常</text>
+    <rect x="367" y="252" width="180" height="38" rx="8" fill="#e4ebef"/><text x="457" y="279" text-anchor="middle">仍需等 B</text>
+    <path d="M28 312H692" stroke="#dccfb9" stroke-width="2"/>
+    <!-- 同一计时器作用于源和副本的两种结果，明确后续写入的目标对象。 -->
+    <text x="28" y="356" font-size="26" font-weight="700">超时作用域 · 谁的结果被写入？</text>
+    <g font-size="20" text-anchor="middle" font-weight="600">
+      <text x="354" y="402">计时器到期</text><text x="572" y="402">随后完成源</text>
+      <rect x="260" y="422" width="187" height="52" rx="9" fill="#f9decd"/>
+      <rect x="475" y="422" width="194" height="52" rx="9" fill="#f9decd"/>
+      <rect x="260" y="493" width="187" height="52" rx="9" fill="#f9decd"/>
+      <rect x="475" y="493" width="194" height="52" rx="9" fill="#cdebe4"/>
+      <text x="354" y="456" fill="#993613">源异常完成</text><text x="572" y="456" fill="#993613">写入 42 失败</text>
+      <text x="354" y="527" fill="#993613">副本异常完成</text><text x="572" y="527" fill="#08685e">写入 42 成功</text>
+    </g>
+    <text x="30" y="456">源.orTimeout</text><text x="30" y="527">源.copy().orTimeout</text>
+  </g>
+</svg>

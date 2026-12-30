@@ -1,0 +1,73 @@
+<!--
+title: 设计模式 12｜适配器模式，快递查询超时能返回查无此单吗？
+date: 2026-12-23
+summary: 从快递接口的参数、业务码和超时语义出发，手写一个可替换的对象适配器，再追踪 Spring MVC 的 HandlerMapping 与 HandlerAdapter 各做了什么。
+tags: [Java, 设计模式, 适配器模式, Spring MVC]
+-->
+<p><a href="./dp-00-guide.html">设计模式复习地图</a> · 第 12 / 21 篇</p>
+<blockquote><p><strong>30 秒回答</strong>　适配器实现调用方需要的目标接口，在内部使用已有组件，转换参数、结果和失败语义。一个常见例子是订单系统统一按运单号查询物流，而某家快递要求额外传入站点并返回数字业务码。适配器可以补齐站点、翻译结果，但不能把超时翻译成查无此单。</p></blockquote>
+
+<h2 id="contract">先把“查不到”拆成三种证据</h2>
+<p>假设原来的订单详情页只接了一家快递，查到空值就显示“暂无物流”。后来接入一家老系统，客服报告有些已签收的订单偶尔显示“查无此单”。原来调用代码把超时、供应商新增状态和明确的查无记录合并成了同一个空值。换一家供应商后，订单页、定时补查和客服后台都复制了这几行判断。</p>
+<p>先定一份调用方能据此作决定的契约。下表中的业务码是练习用的假设，真实接入以供应商协议为准。</p>
+<table>
+<thead><tr><th>站点 7 回应</th><th>适配器的输出</th><th>订单侧可以得出的结论</th></tr></thead>
+<tbody>
+<tr><td>10 或 20</td><td>运输中或已签收</td><td>得到一次明确的物流查询结果</td></tr>
+<tr><td>40</td><td>NOT_FOUND</td><td>当前站点明确查无此记录，需核对站点及号码</td></tr>
+<tr><td>新业务码 91</td><td>UNKNOWN</td><td>能通信，暂时无法解释新状态，需核对协议</td></tr>
+<tr><td>空响应</td><td>IOException</td><td>缺少协议要求的字段，不能更新状态</td></tr>
+<tr><td>调用超时</td><td>SocketTimeoutException</td><td>本次没有获得结果，可保留上次状态并标明查询时间</td></tr>
+</tbody>
+</table>
+<p>尤其要确认状态的粒度。若另一家快递只给“已完结”，它可能涵盖签收和退回两种情况。能做的只有补查明细、增加更粗的结果类型，或返回待确认。靠一张映射表无法补出缺失的事实。</p>
+
+<h2 id="implementation">手写对象适配器 · 调用方不再认识站点编号</h2>
+<p>订单页依赖 <code>Tracking.lookup(number)</code>。已有的 <code>DepotApi.trace(depot, number)</code> 要求传两个参数。<code>DepotTracking</code> 实现前者、持有后者，初始化时就绑定正确的站点。运单号是标识符，<code>0007</code> 中的前导零有意义。</p>
+<pre><code>/** 输入为原样保留的运单号。站点由适配器提供，网络故障仍作为异常上抛。 */
+@Override
+public State lookup(String number) throws IOException {
+    // 空值没有可查询的业务对象，避免触发无意义的远程请求。
+    if (number == null || number.isBlank()) {
+        throw new IllegalArgumentException("运单号不能为空");
+    }
+    // 站点在构造时已经校验，调用方无需了解供应商协议。
+    String code = api.trace(depot, number);
+    // 对方未给出有效业务码时，不能断言查询对象不存在。
+    if (code == null || code.isBlank()) {
+        throw new IOException("快递响应缺少业务码");
+    }
+    // 已知业务码有明确解释，未知码留待核对。
+    return switch (code) {
+        // 运输中还需继续跟踪。
+        case "10" -&gt; State.IN_TRANSIT;
+        // 只有明确签收才能展示已签收。
+        case "20" -&gt; State.DELIVERED;
+        // 供应商确认该站点无记录。
+        case "40" -&gt; State.NOT_FOUND;
+        // 新增码值不应自动触发订单操作。
+        default -&gt; State.UNKNOWN;
+    };
+}</code></pre>
+<p>下载 <a href="./files/ParcelAdapter.java" download="ParcelAdapter.java">ParcelAdapter.java</a>，使用 JDK 17 执行 <code>java ParcelAdapter.java</code>。示例在内存中模拟旧客户端。先验证四种状态，再依次输出空运单号、缺少业务码和模拟超时三条信息。试着把默认分支改成 NOT_FOUND，运单 0009 的断言就会失败。</p>
+
+<h2 id="tradeoffs">类适配器和对象适配器如何取舍？</h2>
+<p>目标是接口时，Java 可以让适配器继承某个已有客户端类并实现目标接口。这种类适配器能利用父类提供的受保护方法，也会占用单继承位置，受 final 限制。示例选择组合，测试可以注入内存替身，生产环境可以注入配置好连接和读取超时的客户端。</p>
+<p>组合仍有成本。要决定谁管理客户端生命周期、哪个层次重试，以及如何记录协议异常。假设外层最多调用三次，客户端每次又最多尝试三次，一次用户请求就可能产生九次调用。应统一总时限，选定一层负责重试。单个、局部且稳定的字段转换可以先写成普通方法。</p>
+
+<h2 id="mvc">从 Spring MVC 看“找谁处理”和“怎么调用”</h2>
+<p>以 Spring Framework 6.2.0 为例。在 <a href="https://github.com/spring-projects/spring-framework/blob/v6.2.0/spring-webmvc/src/main/java/org/springframework/web/servlet/DispatcherServlet.java">DispatcherServlet.doDispatch</a> 中，让一个普通同步 GET 请求经过三个位置。</p>
+<ol>
+<li><strong>getHandler</strong> 遍历 HandlerMapping，查到携带处理器和拦截器的 HandlerExecutionChain。注解控制器通常对应一个 HandlerMethod，里面记录目标对象与方法。</li>
+<li><strong>getHandlerAdapter</strong> 遍历已有适配器，返回首个 supports 为真的实现。找到处理器却找不到可用适配器，会抛出 ServletException。此时应检查处理器类型和适配器注册情况。</li>
+<li><strong>handle</strong> 在前置拦截通过后执行。<a href="https://github.com/spring-projects/spring-framework/blob/v6.2.0/spring-webmvc/src/main/java/org/springframework/web/servlet/mvc/method/annotation/RequestMappingHandlerAdapter.java">RequestMappingHandlerAdapter</a> 负责注解方法的参数解析、调用和返回值处理。<a href="https://github.com/spring-projects/spring-framework/blob/v6.2.0/spring-webmvc/src/main/java/org/springframework/web/servlet/mvc/HttpRequestHandlerAdapter.java">HttpRequestHandlerAdapter</a> 可以直接转给目标的 handleRequest。</li>
+</ol>
+<p>给调度器加一堆类型判断也能处理已知的几种对象。适配器的收益在于新增调用约定时，调度主流程可以保持稳定。风险也随之转移到注册顺序。一个过于宽泛的 supports 可能提前拦下后续适配器本应处理的对象。</p>
+
+<h2 id="quiz">连续追问 · 换掉外部协议之后</h2>
+<details><summary>第一问 · 用 Map 按快递公司取对象，整套设计到底算什么？</summary><p>在订单侧，多个 Tracking 实现可供选择，体现策略。深入某个实现，发现它要把现有 SDK 翻译成目标契约，体现适配。Map 只是查找手段，不能单独确定模式。</p></details>
+<details><summary>第二问 · 每个商户有自己的站点，可以把站点写到共享适配器的字段上吗？</summary><p>不能让不同请求轮流覆盖共享字段，两个请求交错时可能查到别人的数据。应从已授权的商户上下文确定站点，以不可变配置绑定，或显式传入受控的查询上下文。若多个商户共用缓存，键也必须包含隔离范围。</p></details>
+<details><summary>第三问 · InputStreamReader 为什么像这个适配器？</summary><p><a href="https://github.com/openjdk/jdk17u/blob/jdk-17.0.13%2B11/src/java.base/share/classes/java/io/InputStreamReader.java">InputStreamReader</a> 实现 Reader，在内部依据字符集解码字节。一个字符可能需要多个字节，解码器还可能预读。应按协议指定字符集，并避免绕过 Reader 混读内层流。</p></details>
+<details><summary>第四问 · 适配器和桥接都能组合两个对象，如何判断？</summary><p>这次遇到的是既有 SDK 与订单接口不兼容。若一开始就要让“通知种类”和“发送渠道”两个维度独立演进，可以让不同通知持有渠道接口，体现桥接。某个渠道内部仍可用适配器接入供应商。</p></details>
+
+<p><a href="./dp-11-decorator.html">← 上一篇 · 装饰器模式</a>　<a href="./dp-00-guide.html#week">系列目录 ↑</a>　<a href="./dp-13-state.html">下一篇 · 状态模式 →</a></p>

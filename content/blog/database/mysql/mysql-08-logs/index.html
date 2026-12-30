@@ -1,0 +1,100 @@
+<!--
+title: MySQL 08｜三大日志与两阶段提交，扣完库存突然断电怎么办？
+date: 2026-12-23
+summary: 跟踪一次 UPDATE 的 Undo、Redo 和 Binlog，按崩溃位置判断提交还是回滚。用日志序列号解释脏页、检查点和写入抖动，辨析双 1 配置与组提交的保证范围。
+tags: [MySQL, InnoDB, Redo Log, Binlog, Undo Log]
+-->
+
+<p><a href="./mysql-00-guide.html">复习地图</a> · 第 08 / 15 篇</p>
+<blockquote><p><strong>30 秒回答</strong>　扣减库存时，Undo 让事务能回滚、旧快照能读历史值，Redo 让 InnoDB 在崩溃后恢复页的修改，Binlog 把已提交的变更交给复制与恢复工具。启用 Binlog 时，MySQL 通过内部两阶段提交协调两边的结果。即使客户端没有收到成功响应，事务也可能已经提交，所以重试前要先核对业务请求号。</p></blockquote>
+
+<h2 id="update">沿一次 UPDATE 找出三份不同的记录</h2>
+<p>假设 MySQL 8.4 开启二进制日志，业务只修改普通持久化 InnoDB 表，仓位 10 的库存从 2 扣到 1。用这笔变更解释三份日志各自要回答的问题。</p>
+<table>
+<thead><tr><th>日志与归属</th><th>为这次扣减保留什么</th><th>什么时候可以清理</th></tr></thead>
+<tbody>
+<tr><td>Undo Log，InnoDB</td><td>保存还原上一个版本所需的信息，例如旧数量。引擎据此能从 1 恢复到 2，无需生成并执行一条反向 SQL。</td><td>插入 Undo 在提交后通常即可丢弃。更新和删除的 Undo 还可能服务于旧快照，等安全后由 Purge 清理。</td></tr>
+<tr><td>Redo Log，InnoDB</td><td>记录恢复页修改所需的信息，包括持久化 Undo 页本身的修改。崩溃恢复时可补上数据文件中缺少的更改。</td><td>检查点向前推进，且其他使用者也不再需要旧日志后，相应空间可以复用。</td></tr>
+<tr><td>Binlog，Server 层</td><td>按事务记录变更事件。行格式下可描述仓位 10 的行如何改变，便于副本应用和按时间点恢复。</td><td>根据保留策略、备份链和所有消费者的进度清理。副本或订阅者仍需的日志不能提前删除。</td></tr>
+</tbody>
+</table>
+<ol>
+<li><strong>定位并加锁。</strong>Server 层解析并优化语句，引擎按主键锁住目标，检查库存条件。目标页不在 Buffer Pool 时需要读入。</li>
+<li><strong>修改记录。</strong>准备 Undo，更新聚簇记录及受影响的索引。页在缓冲池中变脏，产生的 Redo 先进入日志缓冲区。事务尚未提交，部分 Redo 就可能已写出。</li>
+<li><strong>组织复制事件。</strong>事务性变更先进入会话的 Binlog 事务缓存，大事务可能溢写临时文件。此时出现缓存记录，不能证明最终已提交。</li>
+<li><strong>协调提交。</strong>引擎准备提交，Server 写入完整的事务事件，随后引擎完成提交并释放事务锁。下面单独分析各阶段宕机的决定依据。</li>
+</ol>
+<p>如果这个事务中途主动回滚，Undo 要把改动撤销。回滚本身可能继续产生 Redo。仅凭 Redo 文件里存在一条改动，无法断定对应业务已生效。</p>
+
+<h2 id="wal">日志先行，为什么提交不等于刷完数据页？</h2>
+<p>WAL（Write-Ahead Logging）的关键约束是<strong>把脏页写入数据文件之前，该页所依赖的 Redo 必须先持久化</strong>。日志可以顺序追加并批量同步，多个事务对同一页的改动也能合并到一次数据页写入中。提交时通常无需同步刷完涉及的所有数据页。反过来，包含未提交变更的脏页也可能提前落盘，恢复时仍需 Undo。</p>
+<p>Redo Log Buffer 是进程内存。把日志写给操作系统，和要求操作系统把日志同步到持久介质，是两个不同的动作。日志序列号 LSN 标识日志流中的位置。恢复时从最新有效的检查点开始，检查哪些页需要重做。若一次断电把数据页写坏了一半，启用具备恢复能力的 Doublewrite 时，可以先用完整的页副本修复破损页，再应用 Redo。</p>
+<p>假设当前 LSN 为 1300 万，检查点为 1000 万，相差约 300 万字节。如果一段时间后当前值增长了 800 万，检查点只推进了 200 万，差距就增至 900 万。差值反映检查点落后的程度，不能直接当成脏页数量。Redo 容量受 <code>innodb_redo_log_capacity</code> 等因素约束，长期追不上会迫使引擎加快刷脏，甚至让前台写入等待。应把差值趋势与写入速率、存储延迟和脏页数量放在同一时间段观察。</p>
+
+<h2 id="durability">双 1 和组提交能同时成立吗？</h2>
+<p>先看 <code>innodb_flush_log_at_trx_commit</code>，它控制提交路径上对 InnoDB 日志的写出与同步要求。</p>
+<table>
+<thead><tr><th>值</th><th>提交与后台处理</th><th>风险</th></tr></thead>
+<tbody>
+<tr><td>0</td><td>通常由后台周期性写出并同步。</td><td>进程崩溃也可能丢失尚在进程内存中的日志。</td></tr>
+<tr><td>1</td><td>提交要求相关日志写出并持久化，允许多个事务共享同步。</td><td>依赖文件系统和硬件正确兑现刷盘承诺，不解决介质损坏。</td></tr>
+<tr><td>2</td><td>提交时写到操作系统，后台周期性同步。</td><td>进程退出时操作系统缓存通常仍在。系统崩溃或断电可能丢失近期提交。</td></tr>
+</tbody>
+</table>
+<p>周期由 <code>innodb_flush_log_at_timeout</code> 等因素影响，默认约一秒。后台调度可能晚于目标时间，其他内部活动也可能提前触发同步，因此无法承诺最多只丢一秒。</p>
+<p><code>sync_binlog=1</code> 要求每个二进制日志<strong>提交组</strong>同步到磁盘。设为 0 由操作系统决定时机，设为大于 1 的 N 则累计 N 个提交组后同步。它和上面的 Redo 参数都为 1，通常称为<strong>双 1</strong>。</p>
+<p>假设 8 个事务刚好进入同一组。Server 可以依次写入它们的 Binlog 事件，统一同步，再推进提交。8 个事务仍然有各自的提交边界，摊薄的是同步开销。主动增加等待以扩大提交组，可能牺牲低流量时的响应时间。评估时要同时比较吞吐和提交延迟分位数。</p>
+
+<h2 id="formats">为什么还保留 Binlog，三种格式如何选？</h2>
+<p>Redo 面向具体实例上的页恢复，会循环复用。复制需要把变更传给拥有不同物理页布局的副本。按时间点恢复还要从备份位置开始重放一段连续的事务历史。两者使用的记录方式和保留周期都不同。</p>
+<ul>
+<li><strong>STATEMENT</strong> 记录语句。一次更新十万行时可能很紧凑，但缺少稳定顺序的选择或不确定性表达式可能使重放结果不同。</li>
+<li><strong>ROW</strong> 按变更行记录事件，是 MySQL 8.4 的默认格式。批量更新可能产生大量日志，前后镜像所含列还取决于 <code>binlog_row_image</code>。即便是行格式，DDL 仍可记录为语句事件。</li>
+<li><strong>MIXED</strong> 一般先使用语句格式，遇到某些不适合按语句复制的情况改用行格式。排查历史系统时要识别实际事件类型。MySQL 已弃用切换日志格式的配置方式，新系统优先按行事件理解。</li>
+</ul>
+
+<h2 id="recovery">两阶段提交 · 按断电位置推导库存</h2>
+<p>假设引擎已经永久认定扣减成功，Server 却还没保留完整 Binlog 就宕机。主库恢复后剩 1 件，按 Binlog 重放的副本却还有 2 件。反方向先写完整 Binlog 又没有可恢复的引擎准备状态，也会出现分歧。解决办法是让引擎先进入<strong>可恢复、待决定</strong>的状态。</p>
+<pre><code>InnoDB Prepare   记录已准备的事务，可按协调结果提交或回滚
+        ↓
+Server Binlog    写入事务事件和结束标记，按配置同步
+        ↓
+InnoDB Commit    确认提交，释放锁
+        ↓
+客户端收到成功   这条响应可能在网络中丢失</code></pre>
+<p>下面只讨论单实例内部协调的普通事务，假设 Binlog 已开启、双 1 生效、设备可靠，且只发生一次意外停机。恢复时检查的是磁盘上的有效事务边界，不能把“调用过写接口”等同于“已持久化”。</p>
+<table>
+<thead><tr><th>重启时可找到的证据</th><th>恢复动作</th><th>库存</th></tr></thead>
+<tbody>
+<tr><td>没有完成准备，也没有完整提交记录</td><td>重做必要的页变更，撤销未提交事务。</td><td>2</td></tr>
+<tr><td>InnoDB 已准备，Binlog 缺失或尾部不完整</td><td>有效事务中找不到匹配的 XID，回滚这笔内部事务。</td><td>2</td></tr>
+<tr><td>InnoDB 已准备，Binlog 已有完整事务及匹配 XID</td><td>即使引擎还没完成最终提交，也能补做提交。</td><td>1</td></tr>
+<tr><td>引擎已提交，客户端还没收到响应</td><td>保留结果。客户端用业务幂等键查证，不能直接再扣一次。</td><td>1</td></tr>
+</tbody>
+</table>
+<p>引擎和 Server 之间的内部协调不能替代跨服务事务，也不会等待所有副本执行完成。即使主机本地日志可靠，一次异步复制切换仍可能丢失未传到新主库的变更。</p>
+
+<h2 id="experiment">只读实验 · 识别当前实例能承诺什么</h2>
+<p>在授权练习实例中执行以下只读查询。无需调整参数、重启服务或模拟断电。先确认 Binlog 是否开启，再讨论刷盘配置。</p>
+<pre><code>-- 查看两个日志的持久化要求、后台周期和 Redo 配置容量。
+SELECT @@global.log_bin, @@global.binlog_format, @@global.sync_binlog,
+       @@global.innodb_flush_log_at_trx_commit,
+       @@global.innodb_flush_log_at_timeout,
+       @@global.innodb_redo_log_capacity;
+
+-- 在两次正常练习写入前后分别采样，比较当前位置和检查点的差距。
+SHOW GLOBAL STATUS WHERE Variable_name IN (
+  'Innodb_redo_log_current_lsn', 'Innodb_redo_log_checkpoint_lsn',
+  'Innodb_buffer_pool_pages_dirty', 'Innodb_log_waits'
+);</code></pre>
+<p>举例来说，若 <code>log_bin=1</code>、<code>sync_binlog=1</code>，但 Redo 参数为 2，就不能以“双 1”解释断电恢复。第二组结果是全实例指标，不能拿两次采样差值冒充一条 SQL 的精确开销。<code>Innodb_log_waits</code> 反映日志缓冲区相关等待，单凭它无法证明磁盘上的 Redo 空间已耗尽。</p>
+
+<h2 id="quiz">口述练习 · 谁能把库存恢复到 2？</h2>
+<details><summary>事务还没提交，修改过的页却已经写入数据文件。恢复时会把错误库存留下吗？</summary><p>正常恢复会重做必要的日志，再撤销未提交事务。事务所需的持久化 Undo 结构本身也受 Redo 保护。页已落盘和事务已提交是两个判断。</p></details>
+<details><summary>只在磁盘上看到已准备的事务和一部分 Binlog，为什么不能直接提交？</summary><p>零散事件不能证明该事务完整。对这里的内部事务，恢复时需要找到完整、匹配的提交证据，否则引擎提交会让本地结果与可重放历史不一致。</p></details>
+<details><summary>一条误删语句已经提交，能靠重启或普通回滚救回来吗？</summary><p>正常重启会保留这次提交。先保全备份和日志，在隔离实例中从可用备份重放到错误事务之前，核对受影响行以及后续合法写入，再制定恢复方案。</p></details>
+<details><summary>双 1 打开后还需要备份和副本吗？</summary><p>需要。刷盘策略应对本地崩溃窗口。备份与连续 Binlog 支持回到历史时点，副本用于可用性和读扩展。误删也可能迅速复制到所有副本。</p></details>
+<p>延伸练习 · <a href="./study-107-mysql.html#q-686">两阶段提交</a> · <a href="./study-113-mysql.html#q-717">恢复演练</a> · <a href="./mysql-11-replication.html">主从复制</a></p>
+<p>MySQL 8.4 手册 · <a href="https://dev.mysql.com/doc/refman/8.4/en/innodb-undo-logs.html">Undo</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/innodb-redo-log.html">Redo</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/innodb-parameters.html#sysvar_innodb_flush_log_at_trx_commit">刷盘策略</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/binary-log.html">Binlog 与崩溃恢复</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/replication-formats.html">日志格式</a></p>
+<hr>
+<p><a href="./mysql-07-locks.html">← 07 锁</a> · <a href="./mysql-00-guide.html">复习地图</a> · <a href="./mysql-09-optimization.html">09 SQL 优化 →</a></p>

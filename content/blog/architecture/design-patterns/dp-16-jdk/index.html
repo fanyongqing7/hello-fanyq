@@ -1,0 +1,56 @@
+<!--
+title: 设计模式 16｜JDK 源码，同一个 Comparator 为什么在 TreeSet 里少了一单？
+date: 2026-12-23
+summary: 沿 OpenJDK 17 的排序、插入和遍历路径，辨认策略、迭代器与模板方法。再用 IO、HTTP 请求、Runtime 和动态代理检查识别模式时容易跳过的条件。
+tags: [Java, 设计模式, JDK 源码, 集合, Comparator]
+-->
+<p><a href="./dp-00-guide.html">设计模式复习地图</a> · 第 16 / 21 篇</p>
+<blockquote><p><strong>30 秒回答</strong>　Comparator 把比较规则交给调用方选择，体现策略模式。List.sort 用比较结果确定先后，稳定排序会保留比较值相等的元素和它们的相对顺序。TreeSet 还用比较结果判断键是否重复。如果只比较金额，两张同价订单就可能只留下第一张。一个策略是否合适，要看谁解释它的返回值。</p></blockquote>
+
+<h2 id="orders">先口算一次，再追到调用点</h2>
+<p>约定订单有不可变的编号和金额，金额按分存储，编号在数据集中唯一。按表格顺序分别加入 ArrayList 和 TreeSet。列表在全部插入后再排序，集合在每次 add 时就执行比较。两处都传入 <code>Comparator.comparingLong(Order::cents)</code>。</p>
+<table>
+<thead><tr><th>输入</th><th>比较金额</th><th>TreeSet.add 的结果</th><th>此时按序遍历集合</th></tr></thead>
+<tbody>
+<tr><td>B</td><td>9900</td><td>true</td><td>B</td></tr>
+<tr><td>A</td><td>9900</td><td>false</td><td>B</td></tr>
+<tr><td>C</td><td>1000</td><td>true</td><td>C、B</td></tr>
+</tbody>
+</table>
+<p>列表排序后是 <strong>C、B、A</strong>，集合里是 <strong>C、B</strong>。若需要按金额展示全部订单，排列表就够了。要在有序集合中保留同价的不同订单，可以追加 <code>thenComparing(Order::id)</code>，用新比较器重新建集合并加入原始三条记录。此时遍历顺序为 C、A、B。按新比较器对列表做稳定排序，也会得到这个顺序，因为 A 和 B 已经不再比较为零。</p>
+<p>再改一个条件。允许同一个订单出现不同金额的两条快照，业务只保留最新版本。此时金额加编号也不满足去重需求。要先按编号选择最新版本，再对结果排序。使用有序集合时应让比较为零与元素的 equals 约定一致，并避免在元素入树后修改参与排序的字段。</p>
+
+<h2 id="sort">沿 OpenJDK 17.0.13 的三个断点读排序</h2>
+<ol>
+<li>在 <a href="https://github.com/openjdk/jdk17u/blob/jdk-17.0.13%2B11/src/java.base/share/classes/java/util/Collections.java">Collections.sort(list, c)</a> 看接收对象。它转给 list.sort(c)，静态工具方法没有决定具体列表怎样搬动元素。</li>
+<li>打开 <a href="https://github.com/openjdk/jdk17u/blob/jdk-17.0.13%2B11/src/java.base/share/classes/java/util/List.java">List.sort 默认实现</a>，观察数组副本、排序和用 ListIterator 写回三个步骤。再跳到 <a href="https://github.com/openjdk/jdk17u/blob/jdk-17.0.13%2B11/src/java.base/share/classes/java/util/ArrayList.java">ArrayList.sort</a>，它覆盖了默认实现，直接排序内部数组的有效区间。变量声明为 List 也不改变这次动态分派。</li>
+<li>在 <a href="https://github.com/openjdk/jdk17u/blob/jdk-17.0.13%2B11/src/java.base/share/classes/java/util/Comparator.java">Comparator.thenComparing</a> 观察第一次比较的返回值。只有主比较返回零，组合比较器才继续使用次级规则。它决定两条记录的相对顺序，排序算法的选择仍由集合及数组实现掌握。</li>
+</ol>
+<p>与上面相对照，<a href="https://github.com/openjdk/jdk17u/blob/jdk-17.0.13%2B11/src/java.base/share/classes/java/util/TreeSet.java">TreeSet.add</a> 把元素作为键交给底层映射。在普通构造出的 <a href="https://github.com/openjdk/jdk17u/blob/jdk-17.0.13%2B11/src/java.base/share/classes/java/util/TreeMap.java">TreeMap.put</a> 中，比较为零的分支命中了已有节点。沿这个分支走，就能解释为什么 A 的 add 返回 false。这里没有第二次 equals 检查来挽救 A。</p>
+
+<h2 id="iterator">继续看集合 · 迭代器和模板方法怎么同时出现？</h2>
+<p>假设实现了一个只读列表，继承 <a href="https://github.com/openjdk/jdk17u/blob/jdk-17.0.13%2B11/src/java.base/share/classes/java/util/AbstractList.java">AbstractList</a>，只提供 get 和 size。读源码时可以画两条线。</p>
+<ul>
+<li><strong>遍历。</strong>默认 iterator 返回内部的 Itr。它持有游标、上次返回的位置和预期修改计数，next 调用列表的 get 取得元素。每次创建的迭代器有自己的游标，两个遍历过程仍可能共享同一份底层数据。</li>
+<li><strong>清空。</strong>继承的 clear 先确定整个区间，再交给可覆盖的 removeRange。默认实现逐项调用迭代器的 next 与 remove。清空非空只读列表时，没有支持删除的实现就会遇到 UnsupportedOperationException。父类提供骨架，子类决定哪些操作可用、如何高效执行。</li>
+</ul>
+<p>再把对象换回 ArrayList。它有自己的 Itr，清空时也直接清理数组中的引用。面试时若把 AbstractList 的默认实现原封不动地讲成所有列表的实际路径，就遗漏了最关键的一步。先确认运行时类型是否覆盖了入口。</p>
+
+<h2 id="other">换到其他包，哪里能找到同样的证据？</h2>
+<table>
+<thead><tr><th>源码入口</th><th>跟踪动作</th><th>可以支持的结论</th></tr></thead>
+<tbody>
+<tr><td><a href="https://github.com/openjdk/jdk17u/blob/jdk-17.0.13%2B11/src/java.base/share/classes/java/lang/Runtime.java">Runtime.getRuntime</a></td><td>追到静态字段 currentRuntime 和私有构造器</td><td>类初始化创建实例，访问方法返回同一个对象。单一实例本身不能证明所有操作线程安全。</td></tr>
+<tr><td><a href="https://github.com/openjdk/jdk17u/blob/jdk-17.0.13%2B11/src/java.net.http/share/classes/java/net/http/HttpRequest.java">HttpRequest.newBuilder</a></td><td>先取得 Builder，再配置 URI、请求头和方法，最后检查 <a href="https://github.com/openjdk/jdk17u/blob/jdk-17.0.13%2B11/src/java.net.http/share/classes/jdk/internal/net/http/HttpRequestBuilderImpl.java">build</a></td><td>静态工厂负责取得构建器，建造者负责分步组装请求。缺少 URI 会在 build 报错。构建请求不触发发送。</td></tr>
+<tr><td><a href="https://github.com/openjdk/jdk17u/blob/jdk-17.0.13%2B11/src/java.base/share/classes/java/lang/reflect/Proxy.java">Proxy.newProxyInstance</a></td><td>记录代理实现的接口和传入的 InvocationHandler</td><td>接口调用被交给处理器。处理器可以直接产生结果，不要求已有同接口的业务对象。可以继续看<a href="./dp-18-mybatis.html">Mapper 接口</a>。</td></tr>
+<tr><td><a href="./dp-11-decorator.html#experiment">BufferedInputStream</a> 与 <a href="./dp-12-adapter.html#quiz">InputStreamReader</a></td><td>对照构造参数和暴露给调用方的类型</td><td>缓冲层仍提供字节读取，解码层把字节流转为字符流。第一层增加能力，第二层改变契约。</td></tr>
+</tbody>
+</table>
+
+<h2 id="quiz">连续追问 · 每次换一个前提</h2>
+<details><summary>第一问 · 排序中 compare 返回零是否意味着 equals 返回 true？</summary><p>不一定。只比较金额时两个不同编号完全可以比较为零。列表排序允许这样的并列。把这个比较器交给 TreeSet 会影响集合对重复元素的判断，应相应检查 Set 的等价约定。</p></details>
+<details><summary>第二问 · 为了降序，可以直接将两个 long 金额相减后强转 int 吗？</summary><p>差值可能溢出，强转还会截断高位，把不同金额错判为相等。可用 comparingLong 配合 reversed。只想金额降序、编号升序，应先反转主比较器，再追加编号比较。</p></details>
+<details><summary>第三问 · List.of 创建的列表能直接排序吗？</summary><p>它不支持排序所需的修改。需要保留原始输入时，可创建可修改的 ArrayList 副本再排序。副本只复制元素引用，元素内部状态仍可能共享。</p></details>
+<details><summary>第四问 · 并发修改时没抛 ConcurrentModificationException，能否证明遍历安全？</summary><p>不能。ArrayList 的快速失败检测只尽力发现错误。还有些修改根本不改变结构，例如替换某个位置的值。需要一致视图时应明确同步或快照方案，不能依赖是否抛异常。</p></details>
+
+<p><a href="./dp-15-compare.html">← 上一篇 · 13 组模式对比</a>　<a href="./dp-00-guide.html#week">系列目录 ↑</a>　<a href="./dp-17-spring.html">下一篇 · Spring 源码 →</a></p>

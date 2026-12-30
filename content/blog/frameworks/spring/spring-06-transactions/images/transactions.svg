@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="540" viewBox="0 0 720 540" role="img" aria-labelledby="title detail">
+  <title id="title">外层订单回滚后，三种传播方式怎样影响审计</title>
+  <desc id="detail">每轮都以 C1 写订单。加入事务和保存点使用原连接，最后一起回滚。独立事务在 C2 上提交后才恢复 C1，审计记录保留。</desc>
+  <defs><marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#647686"/></marker></defs>
+  <rect width="720" height="540" rx="22" fill="#fffaf1"/>
+  <g font-family="system-ui, sans-serif" font-size="21" fill="#183153">
+    <text x="26" y="43" font-size="26" font-weight="bold">同一条外层连接 C1，三种审计写法</text>
+    <!-- 对齐三行中的订单与回滚时刻；独立事务单独占据下方的 C2 轨道。 -->
+    <text x="26" y="91" font-weight="bold">REQUIRED</text>
+    <text x="26" y="215" font-weight="bold">REQUIRES_NEW</text>
+    <text x="26" y="397" font-weight="bold">NESTED</text>
+    <g fill="#e6edf1">
+      <rect x="26" y="107" width="154" height="54" rx="9"/><rect x="251" y="107" width="217" height="54" rx="9"/>
+      <rect x="26" y="231" width="154" height="54" rx="9"/>
+      <rect x="26" y="413" width="154" height="54" rx="9"/><rect x="251" y="413" width="217" height="54" rx="9"/>
+    </g>
+    <g fill="#ffe1cb">
+      <rect x="538" y="107" width="156" height="54" rx="9"/><rect x="538" y="231" width="156" height="54" rx="9"/>
+      <rect x="538" y="413" width="156" height="54" rx="9"/>
+    </g>
+    <rect x="228" y="303" width="264" height="54" rx="9" fill="#cdeee5"/>
+    <g text-anchor="middle">
+      <text x="103" y="141">C1 写订单</text><text x="360" y="141">C1 写审计</text><text x="616" y="141">C1 回滚</text>
+      <text x="103" y="265">C1 写订单</text><text x="360" y="265">挂起 C1</text><text x="616" y="265">C1 回滚</text>
+      <text x="360" y="337">C2 写审计并提交</text>
+      <text x="103" y="447">C1 写订单</text><text x="360" y="447">C1 保存点后写审计</text><text x="616" y="447">C1 回滚</text>
+    </g>
+    <path d="M180 258H299M421 258H538" fill="none" stroke="#647686" stroke-dasharray="6 5" stroke-width="2"/>
+    <g stroke="#647686" stroke-width="2.5" fill="none" marker-end="url(#tip)">
+      <path d="M180 134H245"/><path d="M468 134H532"/>
+      <path d="M180 258H202V330H223"/><path d="M492 330H517V258H532"/>
+      <path d="M180 440H245"/><path d="M468 440H532"/>
+    </g>
+    <g text-anchor="end" fill="#a43916">
+      <text x="694" y="91">审计撤销</text><text x="694" y="215" fill="#087f74">审计保留</text><text x="694" y="397">审计撤销</text>
+    </g>
+    <path d="M26 489H694" stroke="#d9d3c9" stroke-width="2"/>
+    <text x="26" y="521">只有第二条路径在外层回滚前，已经独立提交审计。</text>
+  </g>
+</svg>

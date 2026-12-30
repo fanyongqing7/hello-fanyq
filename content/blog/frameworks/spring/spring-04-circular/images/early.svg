@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="504" viewBox="0 0 720 504" role="img" aria-labelledby="title detail">
+  <title id="title">A 的工厂、早期代理和正式引用</title>
+  <desc id="detail">实例化时登记 F。B 请求 A 时调用 F 得到 P。A 初始化完成后复用 P，正式登记时移除临时项。</desc>
+  <defs><marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#647686"/></marker></defs>
+  <rect width="720" height="504" rx="22" fill="#fffaf1"/>
+  <g font-family="system-ui, sans-serif" font-size="21" fill="#183153">
+    <text x="25" y="43" font-size="25" font-weight="bold">只跟踪订单服务 A，按时间向下读</text>
+    <text x="25" y="82">原始对象为 a，工厂 F 在首次反向查找时产生代理 P。</text>
+    <!-- 在同一个时间点横向读取三张表，F 和 P 的类型差异由颜色及文字标明。 -->
+    <text x="25" y="200">① A 已实例化</text>
+    <text x="25" y="303">② B 请求 A</text>
+    <text x="25" y="406">③ A 正式登记</text>
+    <g text-anchor="middle">
+      <text x="273" y="137">一级 · 正式</text>
+      <text x="441" y="137">二级 · 早期</text>
+      <text x="609" y="137">三级 · 工厂</text>
+      <g fill="#e6edf1">
+        <rect x="199" y="161" width="148" height="60" rx="10"/><rect x="367" y="161" width="148" height="60" rx="10"/>
+        <rect x="199" y="264" width="148" height="60" rx="10"/><rect x="535" y="264" width="148" height="60" rx="10"/>
+        <rect x="367" y="367" width="148" height="60" rx="10"/><rect x="535" y="367" width="148" height="60" rx="10"/>
+      </g>
+      <rect x="535" y="161" width="148" height="60" rx="10" fill="#ffe1cb"/>
+      <rect x="367" y="264" width="148" height="60" rx="10" fill="#cdeee5"/>
+      <rect x="199" y="367" width="148" height="60" rx="10" fill="#cdeee5"/>
+      <text x="273" y="200">空</text><text x="441" y="200">空</text><text x="609" y="200">F</text>
+      <text x="273" y="303">空</text><text x="441" y="303">P</text><text x="609" y="303">空</text>
+      <text x="273" y="406">P</text><text x="441" y="406">空</text><text x="609" y="406">空</text>
+    </g>
+    <!-- 首次箭头表示调用工厂产生引用，第二次箭头表示复用同一引用。 -->
+    <g stroke="#647686" stroke-width="2.5" fill="none" marker-end="url(#tip)">
+      <path d="M609 221V242H441V261"/><path d="M441 324V345H273V364"/>
+    </g>
+    <text x="25" y="474" fill="#087f74">B 保存的 P 和容器最终提供的 P 指向同一个代理。</text>
+  </g>
+</svg>

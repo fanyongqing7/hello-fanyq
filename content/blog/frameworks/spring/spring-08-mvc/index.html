@@ -1,0 +1,81 @@
+<!--
+title: Spring 08｜Spring MVC 请求分派、参数绑定与异常处理
+date: 2026-12-23
+summary: 同一个下单接口返回两次 400，一次根本没进控制器。用 MockMvc 重放七次请求，沿分派、参数解析、异常处理与响应写出定位故障。
+tags: [Java, Spring, Spring MVC, DispatcherServlet, MockMvc]
+-->
+<p><a href="./spring-00-guide.html">Spring 复习地图</a> · 第 08 / 12 篇</p>
+<p>监控显示两次 <code>POST /orders</code> 都返回 400，拦截器也都打印了入口日志。第一笔没有进入控制器，第二笔却执行到了库存检查前的数量校验。面试官接着问，既然拦截器已经放行，究竟谁还能拒绝请求？</p>
+<blockquote><p><strong>30 秒回答</strong>　Servlet 容器让请求经过过滤器链，进入 DispatcherServlet。它通过 HandlerMapping 找处理器和拦截器，通过 HandlerAdapter 调用处理器。拦截器放行后，适配器还要解析参数、做必要的类型转换和校验，成功后才会调用方法。返回值可以直接写成响应体，也可以交给视图渲染。分派中抛出的异常会交给异常解析器链处理，所以 HTTP 状态相同，出错的位置可能不同。</p></blockquote>
+
+<h2 id="dispatch">画一次完整的同步下单请求</h2>
+<p>先限定为 Spring Framework 6.2.15 的 Servlet MVC、普通同步请求、注解控制器。下单方法显式声明 <code>consumes = "application/json"</code> 和 <code>produces = "application/json"</code>，参数是 <code>@RequestBody Purchase order</code>。对这个接口，客户端用 Content-Type 说明寄来的内容，用 Accept 说明能接收的表示。</p>
+<ol>
+<li><strong>启动时登记。</strong><code>RequestMappingHandlerMapping</code> 扫描控制器上的映射注解，把类级路径与方法级条件组合为 <code>RequestMappingInfo</code>，关联到 <code>HandlerMethod</code>。后者描述哪个 Bean 上的哪个 Java 方法可以处理请求。每次调用都从注册表查找，无需重新扫包。</li>
+<li><strong>请求时选择。</strong>Tomcat 等容器先执行匹配的 Filter。请求进入 <code>DispatcherServlet</code> 后，按顺序询问 HandlerMapping。路径相同还要看 HTTP 方法、请求头、参数及媒体类型等条件。匹配后得到 <code>HandlerExecutionChain</code>，其中包含处理器与匹配的拦截器。</li>
+<li><strong>适配并调用。</strong>先找到支持该处理器的 HandlerAdapter，再执行拦截器的 <code>preHandle</code>。全部放行后，<code>RequestMappingHandlerAdapter</code> 准备参数，调用控制器，由返回值处理器解释结果。适配器使同一套分派逻辑也能支持其他形式的处理器。</li>
+<li><strong>完成响应。</strong>普通 <code>@RestController</code> 返回本例的对象时，JSON 在适配器内部就会写出。若返回的是视图名，则通常由 ViewResolver 找到 View 后渲染。同步成功路径上，<code>postHandle</code> 在适配器返回后、可能的视图渲染前执行，最后才是 <code>afterCompletion</code>。</li>
+</ol>
+<a href="./images/dispatch.svg" target="_blank" rel="noopener"><img src="./images/dispatch.svg" alt="路由拒绝没有 pre，读取 JSON 失败只有 pre 和 end，进入方法后库存冲突多出 call，成功返回还会出现 post。"></a>
+
+<h2 id="source">源码里哪一步让 Controller 根本没机会执行？</h2>
+<p>从 <a href="https://github.com/spring-projects/spring-framework/blob/v6.2.15/spring-webmvc/src/main/java/org/springframework/web/servlet/DispatcherServlet.java">DispatcherServlet.doDispatch</a> 顺着 <code>getHandler → getHandlerAdapter → applyPreHandle → ha.handle</code> 读。遇到第一笔 400，把断点从控制器向前移动到 <code>InvocableHandlerMethod.getMethodArgumentValues</code>。参数解析器逐项寻找自己支持的参数，任何一项无法解析都可能中止本次调用。</p>
+<table>
+<thead><tr><th>参数从哪里来</th><th>主要读取方式</th><th>容易遗漏的边界</th></tr></thead>
+<tbody>
+<tr><td><code>@PathVariable</code></td><td>读取匹配路径捕获的变量</td><td>路径不匹配与已匹配后数字转换失败是两种错误</td></tr>
+<tr><td><code>@RequestParam</code></td><td>读取 Servlet 请求参数，如查询串或表单</td><td>JSON 属性不会自动成为同名请求参数</td></tr>
+<tr><td><code>@ModelAttribute</code></td><td>创建或取得模型对象，再用 WebDataBinder 绑定</td><td>限定允许写入的字段，避免直接暴露持久化实体</td></tr>
+<tr><td><code>@RequestBody</code></td><td>按目标类型、Content-Type 选择能读取的消息转换器</td><td>请求体通常是一次性流，过滤器提前读完会影响后续读取</td></tr>
+</tbody>
+</table>
+<p>在 <a href="https://github.com/spring-projects/spring-framework/blob/v6.2.15/spring-webmvc/src/main/java/org/springframework/web/servlet/mvc/method/annotation/RequestResponseBodyMethodProcessor.java">RequestResponseBodyMethodProcessor</a> 中，<code>resolveArgument</code> 先调用 <code>readWithMessageConverters</code>。JSON 通常由 Jackson 转成目标对象。残缺内容或缺失必需的正文会触发 <code>HttpMessageNotReadableException</code>。这时还没有可供业务校验的订单对象。</p>
+<p>反过来读同一个类的 <code>handleReturnValue</code>。它先声明请求已经处理，再调用 <code>writeWithMessageConverters</code>。对普通对象，框架综合响应类型、客户端接受范围和可用转换器进行内容协商。<code>@ResponseBody</code> 说明返回值写到响应体，具体编码还要看被选中的转换器。统一包装普通 JSON 结果可以考虑 <code>ResponseBodyAdvice</code>，同时排除文件、流及已经包装的响应。</p>
+
+<h2 id="validation">反序列化成功，校验还会阻止调用吗？</h2>
+<p>假设应用已配置 Bean Validation，在请求参数上标 <code>@Valid</code>，在数量字段加正数约束。合法 JSON 中的 0 可以成功转换成整数，随后被校验器拒绝。参考 <a href="https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-controller/ann-validation.html">MVC 校验规则</a>，回答时应把下面两条路径分开。</p>
+<ul>
+<li>单个请求对象的校验失败，通常抛出 <code>MethodArgumentNotValidException</code>。若紧跟一个可接收该对象错误的 <code>BindingResult</code>，方法可以自己处理这些错误。</li>
+<li>参数上直接有 <code>@Min</code> 等约束时，Spring MVC 6.1 起的内置方法校验可以覆盖整组参数，失败可能抛出 <code>HandlerMethodValidationException</code>。<code>@Valid</code> 本身用于级联校验。类级 <code>@Validated</code> 还可能引入另一条基于代理的方法校验路径，排查时先确认配置。</li>
+</ul>
+<p>实验刻意把“数量至少为一”放在方法体内检查，保证第二个 400 有 <code>call</code> 标记。如果把相同规则提前到上述参数校验阶段，业务代码的计数会减少，但客户端仍可能看到 400。</p>
+
+<h2 id="errors">同一个状态码，怎样找出最早的失败点？</h2>
+<p>在 <code>doDispatch</code> 中，适配器抛错会跳过正常的 <code>postHandle</code>。随后 <code>processDispatchResult</code> 尝试用 HandlerExceptionResolver 处理异常。常规配置下，先找控制器自己的 <code>@ExceptionHandler</code>，再考虑适用的 <code>@ControllerAdvice</code>。还有解析器负责 <code>@ResponseStatus</code> 和框架内置异常。<code>@RestControllerAdvice</code> 让异常处理方法的返回对象可以直接写成响应体。</p>
+<p>例如库存不足抛出 <code>SoldOut</code>，异常处理器把它转换成 409 和固定错误码。此时对已放行的拦截器，<code>afterCompletion</code> 收到的异常参数可能为 null，因为异常已经处理完毕。只数这个参数会漏掉业务拒绝。可以关联同一个 requestId 下的路由结果、异常类型、状态码和耗时，避免输出整份订单正文。</p>
+<p>另一个误区是机械地认为 415 一定发生在读请求体时。看 <a href="https://github.com/spring-projects/spring-framework/blob/v6.2.15/spring-webmvc/src/main/java/org/springframework/web/servlet/mvc/method/RequestMappingInfoHandlerMapping.java">RequestMappingInfoHandlerMapping.handleNoMatch</a>，本例显式声明的媒体类型能在映射阶段就拒绝请求。如果去掉约束，后续转换器选择仍可能失败，此时 <code>preHandle</code> 已经执行。</p>
+
+<h2 id="experiment">重放七个请求，先猜哪几次出现 call</h2>
+<p>先按<a href="./spring-00-guide.html#lab">实验准备</a>准备依赖，下载 <a href="./files/OrderDispatch.java" download="OrderDispatch.java">OrderDispatch.java</a> 到同一目录。程序使用 MockMvc 的独立控制器配置，真实执行 MVC 分派，不监听网络端口。订单最多买两件，预先猜一猜空正文、数量 0 和数量 3 分别会走到哪一步。</p>
+<pre><code>java -cp "lib/*" OrderDispatch.java</code></pre>
+<p>忽略初始化信息与预期的异常解析警告，按请求顺序查看以下七行。<code>end(null)</code> 是完成回调拿到的异常参数，独立的 <code>null</code> 表示该请求根本没有建立拦截器轨迹。</p>
+<pre><code>200 pre call post end(null)
+400 pre end(null)
+400 pre end(null)
+400 pre call end(null)
+409 pre call end(null)
+415 null
+406 null</code></pre>
+<p>第 2、3 次分别发送残缺 JSON 和空正文。第 4 次发送数量 0，方法主动拒绝。第 5 次购买三件，命中库存异常处理器。最后依次把 Content-Type、Accept 改成 text/plain。程序还校验了 200 和 409 的 JSON，防止只看状态码漏掉错误的字段映射。</p>
+<p><strong>变式练习。</strong>只去掉 <code>consumes</code> 约束，保留请求体参数和最后两次请求的输入。对 text/plain 的订单对象，默认转换器仍无法读取。原来期待空轨迹的 415 断言现在应失败，实际出现 <code>pre end(null)</code>。这一步把“路由拒绝”与“读取失败”区分开了。独立 MockMvc 未加载应用完整的安全过滤器、Boot 配置和容器错误页，迁移到项目时还要用真实上下文复验。</p>
+
+<h2 id="layers">Filter、Interceptor 和 AOP 分别能看见什么？</h2>
+<table>
+<thead><tr><th>位置</th><th>能拿到的上下文</th><th>适合的工作与遗漏</th></tr></thead>
+<tbody>
+<tr><td>Servlet Filter</td><td>请求、响应、分派类型</td><td>包装请求、建立跟踪上下文。还没选出 Handler 时无法依赖具体控制器注解</td></tr>
+<tr><td>HandlerInterceptor</td><td>已匹配的处理器及请求</td><td>按处理器统计调用。映射失败可能完全走不到这里</td></tr>
+<tr><td>Spring AOP</td><td>经过代理的方法、实参、结果或异常</td><td>业务审计与耗时。能覆盖非 HTTP 入口，但看不到方法执行前的 JSON 解析失败</td></tr>
+</tbody>
+</table>
+<p>登录和授权策略应放在覆盖范围可验证的安全机制中。单靠 MVC 拦截器的路径规则容易遗漏其他 Servlet、不同分派或路径匹配差异。入口过滤器自身抛出的异常也未必进入 MVC 的异常解析链。</p>
+
+<h2 id="quiz">递进追问 · 先判断请求到达了哪一层</h2>
+<details><summary>追问 1 · HandlerMapping 找到了方法，为什么还需要 HandlerAdapter？</summary><p>映射关心哪个处理器匹配请求。适配器关心这个处理器要怎样调用。注解方法需要组装参数和处理返回值，其他处理器可能直接接收请求和响应。分派器只需选择支持该处理器的适配器。</p></details>
+<details><summary>追问 2 · 两个拦截器按 A、B 顺序注册，B 的 preHandle 返回 false，谁做清理？</summary><p>处理器不执行，两者都不会进入 postHandle。只有此前已经成功放行的 A 收到 afterCompletion。B 在拒绝前自行清理已取得的资源，并负责让客户端拿到合适的响应。</p></details>
+<details><summary>追问 3 · 想给所有下单方法注入当前用户，如何自定义参数解析？</summary><p>用专门的参数注解和类型限定 supportsParameter，在 resolveArgument 从已认证的上下文获取身份。通过 WebMvcConfigurer.addArgumentResolvers 注册。不要把客户端提交的用户号直接当身份，也要测试无认证信息时能否明确拒绝。</p></details>
+<details><summary>追问 4 · 控制器默认单例，为什么两笔订单的参数不会互相覆盖？</summary><p>本次调用的局部变量独立，实验的轨迹放在请求属性里。把订单写到控制器实例字段就会共享可变状态。异步任务如果持有同一可变对象，即使最初用局部变量引用它，也仍有并发风险。</p></details>
+<details><summary>追问 5 · 业务已提交，返回 JSON 时序列化失败，客户端能直接重试吗？</summary><p>不能从响应失败推断业务回滚。看事务提交证据、响应是否已写出及接口的幂等约定，再用稳定的业务请求号查单。继续看<a href="./spring-12-scenarios.html#outbox">订单已落库后的重放问题</a>。</p></details>
+<details><summary>追问 6 · 返回 Callable 后，拦截器回调顺序还相同吗？</summary><p>异步处理启动后，初次分派会走 AsyncHandlerInterceptor 的 afterConcurrentHandlingStarted 分支。结果就绪后会再次分派，拦截器可能再次执行。计时和线程变量清理要区分分派次数与逻辑请求次数。可回到<a href="./study-147-spring.html#q-865">站内 Web 注解题</a>重新口述输入输出。</p></details>
+<hr>
+<p><a href="./spring-07-rollback.html">← 07 事务失效与排查</a> · <a href="./spring-00-guide.html">复习地图</a> · <a href="./spring-09-extensions.html">09 注解与扩展点 →</a></p>

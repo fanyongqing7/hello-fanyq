@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 562" width="720" height="562" role="img" aria-labelledby="title desc">
+  <title id="title">三个同步器的超时与后续状态</title>
+  <desc id="desc">闩锁超时仍需一次倒数，屏障超时会破坏当前轮次，信号量申请超时不消耗许可。放行、重置、归还分别恢复后续操作。</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#56667c"/></marker>
+  </defs>
+  <rect width="720" height="562" rx="24" fill="#fffaf1"/>
+  <g fill="#183153" font-family="system-ui, 'PingFang SC', 'Microsoft YaHei', sans-serif" text-anchor="middle" font-size="21">
+    <text x="360" y="45" font-size="27" font-weight="700">等待预算为 0，条件尚未满足</text>
+    <g text-anchor="start" font-size="23" font-weight="700">
+      <text x="30" y="100">CountDownLatch · 缺一次倒数</text>
+      <text x="30" y="253">CyclicBarrier · 还缺一个参与者</text>
+      <text x="30" y="406">Semaphore · 已无可用许可</text>
+    </g>
+    <g fill="#ffebe0">
+      <rect x="29" y="118" width="242" height="96" rx="14"/>
+      <rect x="29" y="271" width="242" height="96" rx="14"/>
+      <rect x="29" y="424" width="242" height="96" rx="14"/>
+    </g>
+    <g fill="#dff3eb">
+      <rect x="449" y="118" width="242" height="96" rx="14"/>
+      <rect x="449" y="271" width="242" height="96" rx="14"/>
+      <rect x="449" y="424" width="242" height="96" rx="14"/>
+    </g>
+    <g fill="#bc4b20" font-weight="600">
+      <text x="150" y="157">await 返回 false</text>
+      <text x="150" y="310">TimeoutException</text>
+      <text x="150" y="463">tryAcquire 失败</text>
+    </g>
+    <text x="150" y="192">count 仍为 1</text>
+    <text x="150" y="345">本轮 broken</text>
+    <text x="150" y="498">许可仍为 0</text>
+    <g font-size="20">
+      <text x="360" y="154">countDown()</text><text x="360" y="307">reset()</text><text x="360" y="460">release()</text>
+    </g>
+    <g fill="none" stroke="#56667c" stroke-width="3" marker-end="url(#arrow)">
+      <path d="M280 175H438"/><path d="M280 328H438"/><path d="M280 481H438"/>
+    </g>
+    <g fill="#087f74" font-weight="700">
+      <text x="570" y="157">count = 0</text><text x="570" y="310">创建新一轮</text><text x="570" y="463">许可数加 1</text>
+    </g>
+    <text x="570" y="192">后续可直接通过</text>
+    <text x="570" y="345">重新等待全部参与者</text>
+    <text x="570" y="498">后续可重新申请</text>
+  </g>
+</svg>

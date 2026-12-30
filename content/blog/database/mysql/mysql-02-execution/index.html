@@ -1,0 +1,58 @@
+<!--
+title: MySQL 02｜跟着一次查单和一次支付更新看 SQL 执行流程
+date: 2026-12-23
+summary: 从 Java 连接池追到 InnoDB 数据页，区分解析、权限、计划、可见性和结果回传。支付更新多走哪些步骤，为什么超时后还要查单？
+tags: [MySQL, InnoDB, 执行计划]
+-->
+<p><a href="./mysql-00-guide.html">复习地图</a> · 第 02 / 15 篇 · <a href="#quiz">先做自测</a></p>
+<blockquote><p><strong>30 秒回答</strong>　连接建立后，MySQL 在会话里解析 SQL，解析对象名并检查操作权限，优化器选访问路径，执行器按计划调用存储引擎。InnoDB 访问索引页，按事务可见性返回记录。写请求还要处理锁、撤销信息和持久化，提交后客户端才能收到确认。排查耗时时要把借连接、数据库执行和客户端取数分开测。</p></blockquote>
+
+<h2 id="path">查最近 20 笔已支付订单，时间花在哪里？</h2>
+<p>假设 <code>orders</code> 以 <code>id</code> 为主键，有二级索引 <code>(user_id, status, created_at, id)</code>。Java 发出的是一条带参数的查询，下面用具体值展示它的语义。</p>
+<pre><code>-- 同一时间的订单按唯一主键打破并列，保证相同数据集下的顺序稳定。
+SELECT id, created_at, amount
+FROM orders
+WHERE user_id = 42 AND status = 'PAID'
+ORDER BY created_at DESC, id DESC
+LIMIT 20;</code></pre>
+<table>
+<thead><tr><th>位置</th><th>这次请求发生了什么</th><th>遇到慢请求要核对什么</th></tr></thead>
+<tbody>
+<tr><td>应用与连接器</td><td>应用借出 JDBC 连接。新物理连接需要认证，复用已有会话时通常不重复握手</td><td>连接池活跃数、等待队列、事务持有连接的时间</td></tr>
+<tr><td>解析与准备</td><td>词法、语法分析形成结构，解析 orders 和字段，检查相应权限。对象访问还涉及元数据锁</td><td>语法报错、未知列、无权限和等 DDL 是四类问题</td></tr>
+<tr><td>优化器</td><td>比较二级索引反向扫描、回表与扫描后排序的成本，考虑数据分布、LIMIT 和可用统计</td><td>用 EXPLAIN 看选了什么，再比较预估与实际行数</td></tr>
+<tr><td>执行器与 InnoDB</td><td>若选上述索引，先定位用户和状态，在该区间从新到旧扫描。金额不在索引中，需取聚簇记录。普通一致性读要判断版本可见性</td><td>扫描多少候选、回表多少次、页是否已在 Buffer Pool</td></tr>
+<tr><td>结果与驱动</td><td>执行器完成剩余处理，结果经协议返回并映射为 Java 对象。若顺序已满足，可凑够 20 条后提前停止</td><td>发送字节数、网络、对象映射以及是否为每条订单又查一次明细</td></tr>
+</tbody>
+</table>
+<p>这里描述的是逻辑分工。实际权限检查分布在多个步骤，使用服务端预处理时解析与执行也可分开。把“语句发到数据库前等待 900 毫秒、数据库处理 10 毫秒”的问题交给索引优化，最多只能缩短后面这部分。</p>
+
+<h2 id="cost">只改一列，为什么计划会变？</h2>
+<p>把投影缩到 <code>id, created_at</code>，二级索引已经包含所需业务列，可能省去大量回表。若改成查询所有用户的已支付订单，原索引按用户分段，不能直接给出全局时间顺序。即使两条 SQL 都返回 20 行，访问代价也可能相差很大。</p>
+<p>在练习库对比两版查询的 <code>EXPLAIN FORMAT=TREE</code>，寻找索引范围、反向扫描、排序与 LIMIT 的位置。再对可控的只读查询用 <code>EXPLAIN ANALYZE</code> 核对真实执行。它会执行查询，不能把它当成零成本预览。小表、冷热用户分布不均或统计偏差都可能改变选择。见<a href="./mysql-09-optimization.html">第 09 篇</a>。</p>
+
+<h2 id="write">支付回调到达，UPDATE 多做了哪些事？</h2>
+<p>同一订单只允许从待支付转到已支付。假设已验证渠道凭证、商户、币种和金额，下面只观察状态转换。完整入账流程还要在同一业务事务中处理流水和幂等键。</p>
+<pre><code>-- 主键限制目标，旧状态条件确保同一笔支付不会重复推动这次状态转换。
+UPDATE orders SET status = 'PAID'
+WHERE id = 901 AND status = 'PENDING';</code></pre>
+<ol>
+<li><strong>查找并锁定。</strong>沿主键定位，写入要用当前版本判断。若别的事务持有冲突锁，等待结束后再看条件是否仍满足。两次相同回调不能都把同一行从 PENDING 改为 PAID。</li>
+<li><strong>修改记录。</strong>InnoDB 保存可回滚的信息，修改缓冲池中的页，维护涉及 status 的二级索引。页修改有 redo 保护，脏页可稍后刷回数据文件。</li>
+<li><strong>决定提交。</strong>在启用 binlog 的普通 InnoDB 事务中，提交时协调引擎 prepare、记录 binlog 与引擎 commit。显式事务中的 UPDATE 返回行数时，业务尚未必提交。崩溃窗口见<a href="./mysql-08-logs.html">第 08 篇</a>。</li>
+<li><strong>返回结果。</strong>更新 0 行可能是不存在、已支付或已关闭。提交响应丢失时，客户端不能判断提交结果，需用同一业务标识查权威流水，避免再次扣款。</li>
+</ol>
+
+<h2 id="engine">哪些职责属于 Server，哪些属于存储引擎？</h2>
+<p>Server 负责连接、SQL 处理、权限、优化与 binlog 等。存储引擎实现记录访问、索引和各自支持的并发及恢复能力。MySQL 8.4 默认引擎 InnoDB 支持事务、崩溃恢复、行级锁、MVCC 和外键。MyISAM 以表锁为主，不具备同样的事务回滚保证。即便在 Java 上加了事务注解，对非事务表的写入也不能因此获得回滚能力。检查实际表定义比只看服务器默认值可靠。</p>
+<p>旧版 Query Cache 按查询缓存结果，相关表发生写入会使结果失效，写多时还有共享维护成本。MySQL 8.0 已移除这项功能。InnoDB Buffer Pool 缓存的是页。第二次查单即使复用页，也要按本次事务判断可见性。<a href="./study-114-mysql.html#q-720">旧版查询缓存的取舍</a>仅作历史对照。</p>
+
+<h2 id="quiz">口述自测 · 给出能证伪的观察</h2>
+<details><summary>在应用里耗时 2 秒，慢日志却查不到这条 SQL，哪里还可能在等？</summary><p>先核对是否采样、是否超过阈值以及是不是同一实例。对齐请求时间线，测借连接、驱动执行、读取结果和映射，再对照数据库语句事件。若 1.9 秒花在借连接，先找长期占用连接的事务。</p></details>
+<details><summary>管理员收回表权限后，连接池里的老连接一定得重连吗？</summary><p>MySQL 8.4 中，表和列权限变动在下一次请求生效，库级权限在下次 USE 相应库时生效，静态全局权限的变化通常在新连接生效，动态全局权限变化立即生效。需要区分授权层级和角色，不能一概归因于缓存。</p></details>
+<details><summary>订单从 PENDING 改为 PAID，为什么主键没变还要写索引？</summary><p>二级索引键里包含 status，这行在旧状态和新状态下归属的有序区间不同，需维护相应记录。只改未被索引的备注时则不需要同样的键变更。</p></details>
+<details><summary>两个请求都看到待支付，再更新会怎样？</summary><p>先看到的快照无法保留更新权。两个请求都执行带旧状态条件的 UPDATE，先得到锁的事务若提交，后者重新检查后不再匹配。若前者回滚，后者仍有机会成功。再结合唯一流水保证业务幂等。</p></details>
+<p>原题回练 · <a href="./study-101-mysql.html#q-652">存储引擎</a> · <a href="./study-109-mysql.html#q-696">查询与更新</a> · <a href="./study-155-mybatis.html#q-904">MyBatis 的 N+1 查询</a></p>
+<p>查证 · <a href="https://dev.mysql.com/doc/refman/8.4/en/storage-engines.html">存储引擎</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/privilege-changes.html">授权变更</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/select-optimization.html">SELECT 优化</a> · <a href="https://dev.mysql.com/doc/refman/8.0/en/added-deprecated-removed.html">8.0 移除项</a></p>
+<hr>
+<p><a href="./mysql-01-basics.html">← 01 基础</a> · <a href="./mysql-00-guide.html">复习地图</a> · <a href="./mysql-03-innodb.html">03 InnoDB 存储原理 →</a></p>

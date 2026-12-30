@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="438" viewBox="0 0 720 438" role="img" aria-labelledby="title detail">
+  <title id="title">两笔库存流水为何只记录一次 reserve 通知</title>
+  <desc id="detail">上方路径从 place 进入代理，目标内部调用 reserve 时没有经过第二次代理。下方路径直接调用代理的 reserve，计时通知生效。</desc>
+  <defs><marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#647686"/></marker></defs>
+  <rect width="720" height="438" rx="22" fill="#fffaf1"/>
+  <g font-family="system-ui, sans-serif" font-size="21" fill="#183153">
+    <text x="26" y="44" font-size="26" font-weight="bold">一次外部调用，经过哪几个对象？</text>
+    <!-- 蓝色区域是同一个目标的两条执行路径，代理列的绿色节点才会留下通知记录。 -->
+    <rect x="347" y="113" width="347" height="233" rx="18" fill="#e6edf1"/>
+    <g text-anchor="middle">
+      <text x="75" y="94">调用方</text><text x="222" y="94">代理 P</text><text x="520" y="94">目标对象 T</text>
+      <g fill="#cdeee5">
+        <rect x="144" y="135" width="156" height="56" rx="11"/>
+        <rect x="144" y="267" width="156" height="56" rx="11"/>
+      </g>
+      <g fill="#ffffff">
+        <rect x="370" y="135" width="113" height="56" rx="11"/>
+        <rect x="530" y="267" width="141" height="56" rx="11"/>
+      </g>
+      <rect x="530" y="135" width="141" height="56" rx="11" fill="#ffe1cb"/>
+      <text x="75" y="170">下单</text><text x="222" y="170">记录 place</text><text x="426" y="170">place()</text><text x="600" y="170">reserve()</text>
+      <text x="75" y="302">补单</text><text x="222" y="302">记录 reserve</text><text x="600" y="302">reserve()</text>
+      <text x="520" y="229" fill="#a43916">this.reserve() 在 T 内完成</text>
+    </g>
+    <g fill="none" stroke="#647686" stroke-width="2.5" marker-end="url(#tip)">
+      <path d="M105 163H139"/><path d="M300 163H365"/><path d="M483 163H525"/>
+      <path d="M105 295H139"/><path d="M300 295H525"/>
+    </g>
+    <path d="M26 371H694" stroke="#d9d3c9" stroke-width="2"/>
+    <text x="26" y="410" fill="#087f74">reserve 执行 2 次，经过代理的 reserve 调用只有 1 次。</text>
+  </g>
+</svg>

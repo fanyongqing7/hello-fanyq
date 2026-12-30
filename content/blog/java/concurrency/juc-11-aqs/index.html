@@ -1,0 +1,152 @@
+<!--
+title: JUC 11｜AQS 的独占获取、释放与共享传播
+date: 2026-12-23
+summary: AQS 如何把一次获取失败变成排队、挂起和重试？沿 ReentrantLock 的 lock 与 unlock 读懂独占流程，再分析共享传播、条件队列、取消和 JDK 版本差异。
+tags: [Java, JUC, AQS, ReentrantLock, LockSupport]
+-->
+<p><a href="./juc-00-guide.html">JUC 学习地图</a> · 第 11 / 12 篇</p>
+
+<h2 id="definition">AQS 是什么，解决什么问题？</h2>
+<p><strong>AbstractQueuedSynchronizer（AQS）是 Java 用来实现锁和其他同步器的基础框架。</strong> 加锁、等待计数归零、申请许可的判断规则各不相同，却都要处理同一个问题，暂时无法继续的线程该如何排队、暂停、被唤醒和退出等待。</p>
+<p>AQS 把这两部分分开。<strong>子类决定当前线程能不能通过，AQS 负责竞争失败后的等待流程。</strong> 例如 ReentrantLock 内部的 <code>Sync</code> 继承了 AQS，由它和它的具体子类判断锁是否空闲、当前线程能否重入。排队者如何挂起、超时后怎样离队，这些细节由框架处理。</p>
+
+<h2 id="selection">独占和共享怎样使用同一套框架？</h2>
+<p>使用者通常直接调用具体工具的 API。<code>lock.lock()</code> 申请独占持有，成功后要在 finally 中 <code>lock.unlock()</code>。<code>semaphore.acquire()</code> 申请一份共享许可，归还时调用 <code>release()</code>。<code>latch.await()</code> 则只在计数归零后通过，不消耗许可。</p>
+<p>实现者通常把 AQS 子类作为内部同步器。AQS 提供一个 <code>volatile int state</code>，子类选择独占或共享模式，定义如何读取和更新它。</p>
+<table>
+<thead><tr><th>工具</th><th>state 的含义</th><th>通过后会怎样</th></tr></thead>
+<tbody>
+<tr><td>CountDownLatch</td><td>还差多少个完成信号</td><td>减到零后保持开放，所有等待者都可以通过</td></tr>
+<tr><td>Semaphore</td><td>可用许可数</td><td>成功获取要扣减许可，使用结束再归还</td></tr>
+<tr><td>ReentrantLock</td><td>独占持有次数</td><td>同一线程可以重入，释放到零才轮到其他线程</td></tr>
+<tr><td>ReentrantReadWriteLock</td><td>高 16 位保存总读持有次数，低 16 位保存写持有次数</td><td>还需要线程级计数区分每个线程的读重入</td></tr>
+</tbody>
+</table>
+
+<p>自定义时先定义合法状态和转换，再挑选独占或共享钩子。只实现互斥获取与释放，不能自动得到可用的条件等待，还要正确判断独占持有关系，并支持完整释放和恢复原状态。单纯等待一次完成可以直接使用 CountDownLatch，需要传值与传播异常时可以使用 CompletableFuture。参考 <a href="https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/concurrent/locks/AbstractQueuedSynchronizer.html">AQS 的子类契约</a>。</p>
+
+<h3 id="structure">state、持有者和节点状态有什么区别？</h3>
+<p>设 T1 已经两次获得同一把 ReentrantLock，T2 在等待。此时有三个容易混淆的字段。</p>
+<table>
+<thead><tr><th>字段</th><th>本例的一次快照</th><th>由谁维护</th></tr></thead>
+<tbody>
+<tr><td>state</td><td>2，独占持有次数</td><td>AQS 提供 getState、setState、compareAndSetState，子类规定含义和转移规则</td></tr>
+<tr><td>exclusiveOwnerThread</td><td>T1</td><td>继承自 AbstractOwnableSynchronizer，独占实现负责登记和清除</td></tr>
+<tr><td>Node.status</td><td>T2 对应节点可能标有 WAITING</td><td>AQS 的等待、通知和取消流程。与 Thread.State 是不同维度</td></tr>
+</tbody>
+</table>
+<p>换成 <code>CountDownLatch</code>，它的 state 也可能是 2，表示还有两次倒计数。它没有一名持锁者，也不能从 state 推出队列里有两个线程。<strong>state 的含义由同步器定义。</strong></p>
+
+<h2 id="exclusive">独占获取如何从 lock 走到排队？</h2>
+<p>以下以 OpenJDK 17.0.13 的非公平 ReentrantLock 为例。先看 <a href="https://github.com/openjdk/jdk17u/blob/jdk-17.0.13%2B11/src/java.base/share/classes/java/util/concurrent/locks/ReentrantLock.java#L138-L171">Sync.lock()</a> 和 <a href="https://github.com/openjdk/jdk17u/blob/jdk-17.0.13%2B11/src/java.base/share/classes/java/util/concurrent/locks/ReentrantLock.java#L206-L267">两个 Sync 子类</a>。从调用者视角只有一个 lock，从实现视角要区分快速获取、重入和竞争。</p>
+<ol>
+<li><strong>锁空闲。</strong> 非公平实现的 initialTryLock 直接用 CAS 尝试把 state 从 0 改为 1。成功者登记自己为独占持有者，随后返回，整个过程可能连队列都没有创建。</li>
+<li><strong>同一线程重入。</strong> CAS 没有成功，但持有者正是当前线程时，检查计数是否溢出，再把持有次数加一。只有持有者能走这个分支，无需与其他线程竞争这次递增。</li>
+<li><strong>其他线程持有。</strong> 初次尝试失败，进入 AQS 的 acquire(1)。框架会先通过 tryAcquire 再试。锁可能刚刚释放，此时仍有机会直接成功。持续失败才按需创建并连接独占等待节点。</li>
+</ol>
+<pre><code>lock()
+  ├─ initialTryLock() 成功                    → 直接返回
+  └─ acquire(1)
+       ├─ tryAcquire(1) 成功                  → 直接返回
+       └─ 失败 → 建节点 → 入队 → 复查 → 必要时挂起
+                              ↑              ↓
+                              └───── 唤醒后重试</code></pre>
+
+<h3 id="permit">为什么需要队列和 park？</h3>
+<p>单用 CAS 反复竞争，长时间拿不到资源的线程可能消耗大量 CPU。单用 <a href="https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/concurrent/locks/LockSupport.html">LockSupport</a> 又没有持久的共享条件。每个线程最多积累一份许可，连续两次 unpark 不会保存两份。park 还可能因中断或虚假唤醒返回，所以返回后必须重查条件。</p>
+<p>AQS 采用 CLH 队列的变体。竞争线程关联一个节点，通过前驱关系判断自己何时有资格再次尝试。JDK 17 还维护后继链接，便于通知和清理。<code>head</code> 表示已推进到的位置，<code>tail</code> 是队尾。无竞争的快速路径可能根本没有创建队列，因此用 head 查持有者从一开始就不成立。</p>
+<h3 id="source">源码中的入队、复查和挂起</h3>
+<p>打开 <a href="https://github.com/openjdk/jdk17u/blob/jdk-17.0.13%2B11/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java#L615-L706">AQS.acquire(Node…)</a>。第一次阅读只追踪独占获取，即 shared 为 false 的路径。</p>
+<ol>
+<li><strong>连接节点。</strong> 队列尚未建立时先初始化一个头节点。新节点先写自己的 prev，再用 CAS 把 tail 从旧尾更新为自己，成功后才补上前驱的 next。若竞争失败，需要清除旧的前驱记录并重新尝试。</li>
+<li><strong>判断位置。</strong> 已入队的线程若发现自己的前驱是 head，就有资格调用 tryAcquire。前驱已经取消时先协助清理队列。普通后继不能同时越过所有前驱去争锁。</li>
+<li><strong>登记等待。</strong> 需要阻塞时先把本节点的 status 设为 WAITING，再绕回循环复查。只在仍无法通过时调用 park 或限时的 parkNanos。刚被唤醒的首个竞争者还可能短暂自旋。</li>
+<li><strong>重新竞争。</strong> 从 park 返回只说明线程可以继续执行。获取成功的首个排队节点才会成为新 head，清理自己的 prev、waiter 和旧头的 next。失败则按条件再次等待。</li>
+</ol>
+<p>这就解释了一个关键时序。<strong>释放恰好发生在挂起之前，通知会丢吗？</strong> 若释放发生在设置 WAITING 之前，首个竞争者设置标志后会再尝试获取。若释放发生在最后一次检查和 park 之间，提前到达的 unpark 许可让 park 可以直接返回。仅靠一次“检查失败后立即休眠”无法覆盖这两个窗口。</p>
+
+<h2 id="release">独占释放时，为什么 unlock 不直接移交锁？</h2>
+<p>一次 unlock 对应一次 <code>release(1)</code>。先由 ReentrantLock 的 tryRelease 判断是否完全释放，再由 <a href="https://github.com/openjdk/jdk17u/blob/jdk-17.0.13%2B11/src/java.base/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java#L971-L978">AQS.release</a> 决定是否通知后继。假设 T1 总共持有两层，T2 已经排在第一个等待位置。</p>
+<table>
+<thead><tr><th>动作</th><th>state 与持有者</th><th>后继会怎样？</th></tr></thead>
+<tbody>
+<tr><td>T1 第一次解锁</td><td>2 → 1，持有者仍是 T1</td><td>tryRelease 返回 false，本次不通知。锁仍归 T1。</td></tr>
+<tr><td>T1 第二次解锁</td><td>先清空持有者，再把 state 从 1 写为 0</td><td>tryRelease 返回 true，signalNext(head) 尝试清除后继的等待标志并执行 unpark。</td></tr>
+<tr><td>T2 获得调度</td><td>若 state 仍为 0，T2 才有机会 CAS 成功并登记持有者</td><td>成功后推进头节点。若锁已被其他线程取得，就要继续等待。</td></tr>
+</tbody>
+</table>
+<p>若非持有者调用 unlock，tryRelease 会抛出 IllegalMonitorStateException。最后一次释放时先清空持有者，再发布可用状态，避免后来的获取者已经登记自己，旧持有者却仍能覆盖那条记录。</p>
+<p><strong>排队顺序和公平策略是两回事。</strong> 非公平锁允许新线程直接在快速路径争抢。公平实现的 initialTryLock 会检查 hasQueuedThreads，后续 tryAcquire 会检查 hasQueuedPredecessors。无参 tryLock() 即使在公平锁上也允许抢先尝试。调度器什么时候运行一个已被唤醒的线程，仍由运行环境决定。</p>
+
+<h3 id="cancel">超时、中断与取消</h3>
+<p>普通 acquire 在等待期间遇到中断，可以先记录下来，继续等待并在成功后恢复中断标志。可中断入口允许放弃等待并抛出 InterruptedException。定时获取超过预算也会走取消路径。</p>
+<p><strong>超时节点如何退出？</strong> <code>cancelAcquire</code> 清空 waiter 并标记 CANCELLED。若节点已经接入队列，则调用 <code>cleanQueue</code> 从尾部沿 prev 检查相邻关系，尝试断开取消节点并修正前后链接。若修复后有效节点成为头节点的直接后继，还可能补发通知。遇到并发修改需要重新核对，不能靠一次简单的链表删除完成。</p>
+<h2 id="queue">共享获取和释放如何传播？</h2>
+<p>独占模式下，<code>tryAcquire</code> 返回布尔值。共享模式下，<code>tryAcquireShared</code> 返回整数，除了本次是否成功，还能说明后继有没有机会。</p>
+<ul>
+<li><strong>负数</strong>表示获取失败，需要等待或退出。</li>
+<li><strong>零</strong>表示本次成功，但后续共享获取预计无法成功。例如拿走最后一份许可。</li>
+<li><strong>正数</strong>表示本次成功，后续共享获取仍有机会。例如计数归零后始终开放的闩锁。</li>
+</ul>
+<p>JDK 17 的主循环用 <code>&gt;= 0</code> 判断成功。共享节点成为头节点后会检查共享后继，由后继再次判断资源是否真的够用。</p>
+
+
+<p>定时入口 <code>tryAcquireSharedNanos</code> 先检查中断，再尝试获取。失败且仍有等待预算，才进入带截止时间的 acquire 循环。这里使用 SharedNode，获取成功后还可能继续通知另一个共享节点。</p>
+<a href="./images/shared.svg" target="_blank" rel="noopener"><img src="./images/shared.svg" alt="T1 和 T2 依次入队。发布者通知 T1，T1 获取成功后推进头节点并通知共享后继 T2。后来的线程可直接读取开放状态。"></a>
+<p>以上图所示的一种排队顺序为例。两名线程都已经设置等待标志。</p>
+<ol>
+<li>发布者成功修改状态。<code>releaseShared</code> 在 <code>tryReleaseShared</code> 返回 true 后调用 <code>signalNext(head)</code>，尝试清除后继 T1 的 WAITING 标志并唤醒它。</li>
+<li>T1 获得调度后重新尝试共享获取。成功时它的节点变成新 head，节点上的 waiter 引用被清理。这个阶段可以先于 T1 从获取方法返回。</li>
+<li><code>signalNextIfShared</code> 检查新头的后继。若是处于等待状态的共享节点，就继续通知 T2。T2 仍要自己试一次。把同步器换成只增加一份许可的 Semaphore，T2 即使醒来，也可能因剩余许可为零而再次等待。</li>
+</ol>
+<p>关键在于区分“一个线程尝试传播通知”和“多个线程最终能通过”。前者属于 AQS 的实现，后者取决于子类是否消耗资源，以及在这段时间里还有谁参与竞争。</p>
+
+<h2 id="condition">条件队列与同步队列如何衔接？</h2>
+<p>同步队列中的节点已经在竞争同步状态。条件队列中的线程则要等某个条件变化，之后才重新加入竞争。signal 做的是后者到前者的转移，发出通知的线程仍持有独占锁。</p>
+<p>ReentrantLock 可以通过 newCondition() 为不同条件创建独立的等待队列。T1 持锁两次后调用 <code>await()</code>，<code>enableWait</code> 记录原状态，把节点接到条件队列，再完整释放持有次数。T2 调用 <code>signal()</code>，在 <code>doSignal</code> 里尝试清除 COND 位并转入同步队列。只有重新取得原先的两层独占持有，T1 才能离开等待方法。</p>
+<p>对于已进入等待的线程，比较 JDK 17 中两条竞争路径。若中断路径先清除 COND，等待会取消，线程重新获取锁后抛出 InterruptedException。若信号转移先成功，中断不能把同一节点重新转移一次。线程在重新获取锁后可以正常返回并恢复中断标志。讨论该细节时要限定到本实现的 <code>ConditionObject.await()</code>，不要套给所有 Condition 实现。</p>
+
+<h3 id="versions">阅读 JDK 8 和 17 源码时的差别</h3>
+<table>
+<thead><tr><th>源码版本</th><th>等候通知</th><th>取消、条件与共享</th></tr></thead>
+<tbody>
+<tr><td><a href="https://github.com/openjdk/jdk8u/blob/master/jdk/src/share/classes/java/util/concurrent/locks/AbstractQueuedSynchronizer.java">JDK 8u</a></td><td>经典路径通过前驱的 waitStatus = SIGNAL（−1）表达通知责任</td><td>CANCELLED 为 1，CONDITION 为 −2。共享路径可见 PROPAGATE 和 doReleaseShared</td></tr>
+<tr><td>JDK 17.0.13</td><td>节点将自身的 status 设为 WAITING（1）后复查</td><td>CANCELLED 为负数，COND 为 2，可与 WAITING 组合。共享获取成功后可见 signalNextIfShared</td></tr>
+</tbody>
+</table>
+<p>若看到“取消状态是正数”的说法，先核对源码版本。常量属于具体实现，不能当成跨版本 API 契约。</p>
+
+<h2 id="hooks">自定义一次性共享闩锁</h2>
+<p>下面的 <code>Ready</code> 是附件中一个继承 AQS 的一次性闩锁。为了让状态转换一眼可见，关闭取 0，开放取 1。参数在此处不表示许可数量。</p>
+<pre><code>/** 开放时允许所有读者通过，关闭时交给框架决定排队或超时。 */
+@Override
+protected int tryAcquireShared(int unused) {
+    // 读者不消耗状态。正数表示成功，后继也可能继续。
+    return getState() == 1 ? 1 : -1;
+}
+
+/** 只有首次发布把门从关闭改为开放，需要通知排队者。 */
+@Override
+protected boolean tryReleaseShared(int unused) {
+    // CAS 失败意味着已经开放，重复调用无需再次发出放行信号。
+    return compareAndSetState(0, 1);
+}</code></pre>
+<p>发布者先写普通字段 <code>payload = 42</code>，再 CAS 更新 state。T1、T2 都要通过 <code>getState()</code> 读到 1 才能读取 payload。按 happens-before 关系串起普通写、状态发布、状态读取和普通读，就能说明为什么两个结果都必须是 42。</p>
+<p>如果改为先 CAS 再写 payload，获取成功并不能保证读取到这次写入。如果两个发布者都先写 payload，只有一个 CAS 成功也不能撤销另一个线程的普通写。这个同步器的前提是<strong>单写者、一次发布</strong>。</p>
+<h3 id="experiment">一次 releaseShared 能通过几个线程？</h3>
+<p>下载 <a href="./files/SharedGate.java" download="SharedGate.java">SharedGate.java</a>，使用 JDK 17 运行。自定义同步器只有一次 0 → 1 的转换。状态为 1 时，每个线程都能成功获取，且不消耗状态。这里借用了闩锁的语义，特意让状态变化方向与 CountDownLatch 相反。</p>
+<pre><code>java SharedGate.java</code></pre>
+<pre><code>发布前：两个共享节点已入队
+T1=42，T2=42，后续获取无需等待</code></pre>
+<p>程序在发布前后各调用一次 <code>tryAcquireSharedNanos(1, 0)</code>。第一次失败，最后一次立即成功。两次都没有等待预算，决定结果的只有同步状态。中间两名工作线程通过 <code>isQueued</code> 确认已入队后才发布。该探针只用于控制实验交错，不能用来决定何时允许其他代码读取数据。</p>
+<p>对照实验可以把首次 <code>releaseShared(1)</code> 换成直接调用本例的 <code>tryReleaseShared(1)</code>。后者可以修改状态，却绕开 AQS 的唤醒流程。若两个节点都已经挂起，可能等到超时重检或其他唤醒才有进展。若它们尚未挂起，仍可能立即通过。两种结果都符合这个反例的条件。</p>
+
+<h2 id="quiz">AQS 常见追问</h2>
+<details><summary>追问 1 · CAS 更新 tail 成功了，前驱的 next 还没写好，此时发生释放会丢通知吗？</summary><p>此时节点还在入队流程，不能直接挂起。补完链接后会再次检查获取条件，设置等待标志后还要复查。若此时资源可用，线程可以自己获得。若被别人抢先获取，就需要等待新的释放。</p></details>
+<details><summary>追问 2 · 既然有 FIFO 队列，为什么还会出现插队？</summary><p>新线程可能先在获取钩子中竞争成功，根本不进入队列。是否尊重已排队的前驱由具体同步器决定。即便采用公平策略，也不能保证操作系统按线程到达时间调度。</p></details>
+<details><summary>追问 3 · 普通 acquire 等待期间收到中断，标志会被吃掉吗？</summary><p>在 JDK 17 的不可中断获取路径中，循环可以先记录中断，继续竞争，成功返回前重新设置中断标志。可中断入口则可取消获取并报告 InterruptedException。</p></details>
+<details><summary>追问 4 · 为什么要区分条件队列和同步队列？</summary><p>条件队列按不同谓词组织尚未具备竞争条件的线程。同步队列组织已经在竞争同步状态的节点。signal 改变节点所在的等待阶段，不会把锁移交给被通知者。</p></details>
+<details><summary>追问 5 · 两次 releaseShared 都会返回 true 吗？</summary><p>本例只有第一次 CAS 能把 0 改为 1，第二次返回 false。Semaphore 的 release 则能连续增加许可。返回值表达子类定义的释放结果，不能用调用次数替代它。</p></details>
+<p>相关练习 <a href="./study-027-concurrency.html#q-246">不同同步器的 state 对照题</a></p>
+<hr>
+<p><a href="./juc-10-async.html">← 10 异步编排</a> · <a href="./juc-00-guide.html">学习地图</a> · <a href="./juc-12-diagnostics.html">12 故障排查 →</a></p>

@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="540" viewBox="0 0 720 540" role="img" aria-labelledby="title detail">
+  <title id="title">订单客户端的初始化和销毁轨迹</title>
+  <desc id="detail">按顺序读取四行。初始化前处理器在链内执行注解回调，正常关闭上下文后才触发销毁。</desc>
+  <defs><marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#647686"/></marker></defs>
+  <rect width="720" height="540" rx="22" fill="#fffaf1"/>
+  <g font-family="system-ui, sans-serif" font-size="21" fill="#183153">
+    <!-- 前两行把属性赋值与前置链内的注解回调分开。 -->
+    <text x="24" y="42" font-size="25" font-weight="bold">① 客户端何时拿到凭证？</text>
+    <text x="24" y="167" font-size="25" font-weight="bold">② 初始化前处理器链</text>
+    <rect x="24" y="186" width="672" height="62" rx="12" fill="#cdeee5"/>
+    <text x="360" y="225" text-anchor="middle">…　→　@PostConstruct 校验凭证　→　…</text>
+    <!-- 后两行对齐正常使用前后的回调，便于与断言序列核对。 -->
+    <text x="24" y="297" font-size="25" font-weight="bold">③ 初始化方法及后处理，之后交给调用方</text>
+    <text x="24" y="425" font-size="25" font-weight="bold">④ 容器正常关闭时，依次执行销毁回调</text>
+    <g text-anchor="middle">
+      <g fill="#e6edf1">
+        <rect x="24" y="60" width="207" height="60" rx="11"/><rect x="268" y="60" width="189" height="60" rx="11"/><rect x="494" y="60" width="202" height="60" rx="11"/>
+        <rect x="24" y="317" width="207" height="60" rx="11"/><rect x="268" y="317" width="189" height="60" rx="11"/><rect x="494" y="317" width="202" height="60" rx="11"/>
+      </g>
+      <g fill="#ffe1cb">
+        <rect x="24" y="445" width="207" height="60" rx="11"/><rect x="268" y="445" width="189" height="60" rx="11"/><rect x="494" y="445" width="202" height="60" rx="11"/>
+      </g>
+      <text x="127" y="98">Client 构造</text><text x="362" y="98">Setter 注入</text><text x="595" y="98">BeanNameAware</text>
+      <text x="127" y="354">afterPropertiesSet</text><text x="362" y="354">open</text><text x="595" y="354">可包装为代理</text>
+      <text x="127" y="483">@PreDestroy</text><text x="362" y="483">destroy</text><text x="595" y="483">release</text>
+    </g>
+    <g stroke="#647686" stroke-width="2.5" fill="none" marker-end="url(#tip)">
+      <path d="M233 90H264"/><path d="M459 90H490"/>
+      <path d="M233 347H264"/><path d="M459 347H490"/>
+      <path d="M233 475H264"/><path d="M459 475H490"/>
+    </g>
+  </g>
+</svg>

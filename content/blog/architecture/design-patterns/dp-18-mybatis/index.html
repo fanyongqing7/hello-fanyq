@@ -1,0 +1,61 @@
+<!--
+title: 设计模式 18｜MyBatis 源码，调用两次 Mapper 为什么只见一次 SQL？
+date: 2026-12-23
+summary: 沿 MyBatis 3.5.19 的一次 selectOne 追踪 Mapper 代理、执行器组装、两级缓存、插件顺序与参数绑定。用断点区分命中的是哪一层缓存，以及哪些调用不会经过插件。
+tags: [Java, 设计模式, MyBatis, 动态代理, 缓存]
+-->
+<p><a href="./dp-00-guide.html">设计模式复习地图</a> · 第 18 / 21 篇</p>
+<blockquote><p><strong>30 秒回答</strong>　Mapper 接口通过 JDK 动态代理把方法调用转换为映射语句。执行器外面可以套插件代理和负责二级缓存的 CachingExecutor。进入 BaseExecutor 后还要查本地缓存，未命中才交给具体执行器。两次调用只出现一次 SQL，可以是本地缓存命中。先确认是否同一会话，再观察第二次调用停在哪一层。</p></blockquote>
+<p>固定到 <strong>MyBatis 3.5.19</strong>。以下用原生 SqlSession，执行器选 SIMPLE，普通 SELECT 查询一张订单，不用游标、嵌套查询或自定义结果处理器。先保证 SQL 参数、分页和映射配置都相同。这样在第二次查询消失时，才有足够证据区分原因。</p>
+
+<h2 id="assembly">打开会话时，执行器已经装好了</h2>
+<p>读 <a href="https://github.com/mybatis/mybatis-3/blob/mybatis-3.5.19/src/main/java/org/apache/ibatis/session/SqlSessionFactoryBuilder.java">SqlSessionFactoryBuilder.build</a> 时先区分两个阶段。接收配置文件流的重载负责解析配置，接收 Configuration 的重载可以直接构造 DefaultSqlSessionFactory。应用通常复用构建出的工厂，具体会话由工厂按需创建，不应把一个原生 SqlSession 放进共享单例供多个请求并发使用。</p>
+<p>在 <a href="https://github.com/mybatis/mybatis-3/blob/mybatis-3.5.19/src/main/java/org/apache/ibatis/session/defaults/DefaultSqlSessionFactory.java">openSessionFromDataSource</a> 里跟进 <a href="https://github.com/mybatis/mybatis-3/blob/mybatis-3.5.19/src/main/java/org/apache/ibatis/session/Configuration.java">Configuration.newExecutor</a>，按构造顺序画三层。</p>
+<ol>
+<li>根据类型创建 SimpleExecutor、ReuseExecutor 或 BatchExecutor。这个分支集中管理实例化，可解释为简单工厂思想。</li>
+<li>若全局 cacheEnabled 开启，在执行器外加一层 CachingExecutor。双方都是 Executor，新增的缓存逻辑可以复用不同的执行器实现，体现<a href="./dp-11-decorator.html">装饰器模式</a>。</li>
+<li>经过 interceptorChain.pluginAll。符合条件的插件可以在外面继续包装代理。最终交给会话的是组装完成的对象。</li>
+</ol>
+<p>先装内层、后装外层，调用时反过来。<strong>看到 CachingExecutor 只能说明存在缓存包装层。</strong>映射语句若没有关联缓存，仍会直接走内层。</p>
+
+<h2 id="mapper">调用 findById(42)，接口没有实现类，谁来执行？</h2>
+<pre><code>OrderMapper.findById(42)
+  → MapperProxy.invoke
+  → PlainMethodInvoker.invoke → MapperMethod.execute
+  → DefaultSqlSession.selectOne → selectList
+  → Executor.query
+  → 条件允许时查询二级缓存
+  → BaseExecutor.query 查询本地缓存
+  → 未命中时进入 SimpleExecutor.doQuery</code></pre>
+<p><a href="https://github.com/mybatis/mybatis-3/blob/mybatis-3.5.19/src/main/java/org/apache/ibatis/binding/MapperProxyFactory.java">MapperProxyFactory.newInstance</a> 调用 Proxy.newProxyInstance，把 Mapper 接口和处理器交给 JDK。这里无需先写一个 OrderMapperImpl。<a href="https://github.com/mybatis/mybatis-3/blob/mybatis-3.5.19/src/main/java/org/apache/ibatis/binding/MapperProxy.java">MapperProxy.invoke</a> 对 Object 的方法、接口默认方法与普通映射方法分别处理。普通方法的调用元数据可以缓存，方法本身每次仍可执行。</p>
+<p>走进 <a href="https://github.com/mybatis/mybatis-3/blob/mybatis-3.5.19/src/main/java/org/apache/ibatis/binding/MapperMethod.java">MapperMethod.execute</a>。本例在 OrderMapper 直接声明方法，映射语句通常按接口全限定名加方法名定位。SELECT 再结合返回类型等信息决定走单条、集合、Map 或游标路径。这里约定返回 Order 对象，因此走 selectOne。</p>
+<p><a href="https://github.com/mybatis/mybatis-3/blob/mybatis-3.5.19/src/main/java/org/apache/ibatis/session/defaults/DefaultSqlSession.java">DefaultSqlSession.selectOne</a> 先取列表，再检查条数。没有记录时返回 null，一条时取出该对象，多条时抛 TooManyResultsException。单条返回类型不会为 SQL 自动补上 LIMIT 1。若要求某业务键唯一，应检查查询条件和数据库约束。</p>
+
+<h2 id="cache">同一条查询，设计三轮对照</h2>
+<p>把断点分别放在 <a href="https://github.com/mybatis/mybatis-3/blob/mybatis-3.5.19/src/main/java/org/apache/ibatis/executor/CachingExecutor.java">CachingExecutor.query</a> 的 tcm.getObject、<a href="https://github.com/mybatis/mybatis-3/blob/mybatis-3.5.19/src/main/java/org/apache/ibatis/executor/BaseExecutor.java">BaseExecutor.query</a> 的 localCache.getObject 和 <a href="https://github.com/mybatis/mybatis-3/blob/mybatis-3.5.19/src/main/java/org/apache/ibatis/executor/SimpleExecutor.java">SimpleExecutor.doQuery</a>。每轮从冷缓存开始，假定数据不变，不发生淘汰，查询不要求刷新缓存。</p>
+<table>
+<thead><tr><th>条件</th><th>第二次调用应到达哪里</th><th>两次共发几次查询</th></tr></thead>
+<tbody>
+<tr><td>同一会话，localCacheScope 为 SESSION，命名空间没有二级缓存</td><td>BaseExecutor 找到本地结果，不进入 doQuery</td><td>1</td></tr>
+<tr><td>只把上轮的范围改为 STATEMENT</td><td>最外层语句结束后本地缓存已清理，两次都进入 doQuery</td><td>2</td></tr>
+<tr><td>两次使用不同会话，共享同一工厂。启用二级缓存，结果可缓存，第一会话已经成功提交</td><td>第二会话在 CachingExecutor 取得结果，连本地查询分支也不用进</td><td>1</td></tr>
+</tbody>
+</table>
+<p>第三轮需要全局开关开启、映射关联缓存、useCache 为真且没有自定义 ResultHandler。若使用默认序列化缓存，结果对象还要满足序列化要求。首次查询未命中时，结果通过 <a href="https://github.com/mybatis/mybatis-3/blob/mybatis-3.5.19/src/main/java/org/apache/ibatis/cache/decorators/TransactionalCache.java">TransactionalCache</a> 暂存，成功提交路径再写入共享缓存。不能假定第一个会话刚查完，另一个会话立刻就能命中。</p>
+<p>看似相同的 SQL 仍可能使用不同键。检查 BaseExecutor.createCacheKey 中的映射语句 ID、分页偏移和上限、最终 SQL、参与绑定的参数值，以及配置存在时的环境 ID。租户过滤如果在键生成后才改写 SQL，缓存命中可能绕过后续改写。需要让租户条件在构建键前就参与查询，或对无法安全隔离的路径禁用相应缓存并隔离会话。</p>
+
+<h2 id="jdbc">真正执行 SQL 时，谁控制流程，谁处理差异？</h2>
+<p>本地未命中后，BaseExecutor 的 queryFromDatabase 先写入执行占位，调用子类 doQuery，在 finally 中移除占位，成功才放入实际结果。这是模板方法的分工。SimpleExecutor 为本次查询准备语句、设置参数、执行并清理语句。换另一种执行器，缓存流程仍可复用。</p>
+<p>继续跟默认预编译语句的 <a href="https://github.com/mybatis/mybatis-3/blob/mybatis-3.5.19/src/main/java/org/apache/ibatis/executor/statement/PreparedStatementHandler.java">parameterize</a>，进入 <a href="https://github.com/mybatis/mybatis-3/blob/mybatis-3.5.19/src/main/java/org/apache/ibatis/scripting/defaults/DefaultParameterHandler.java">DefaultParameterHandler.setParameters</a>。参数遍历过程固定，每一项交给对应 TypeHandler.setParameter 完成 JDBC 绑定。新增业务类型时可以换处理策略，无需重新设计查询流程。</p>
+
+<h2 id="plugins">两个插件都命中 query，谁先计时？</h2>
+<p>假设按 A、B 的顺序注册，两者都使用默认包装机制，命中同一方法签名，各调用一次 proceed。<a href="https://github.com/mybatis/mybatis-3/blob/mybatis-3.5.19/src/main/java/org/apache/ibatis/plugin/InterceptorChain.java">pluginAll</a> 每次把包装结果交给下一个插件，所以最后形成 B(A(执行器))。正常调用顺序是 B 前置 → A 前置 → 执行器 → A 后置 → B 后置。若 B 提前返回，A 根本不会执行。</p>
+<p>再查 <a href="https://github.com/mybatis/mybatis-3/blob/mybatis-3.5.19/src/main/java/org/apache/ibatis/plugin/Plugin.java">Plugin.invoke</a> 的签名匹配。四参数 query 与六参数 query 是不同方法。这里从 SqlSession 进入的是四参数入口，CachingExecutor 在内部调用自己的六参数重载时没有重新进入同一层外部代理。只拦截六参数重载，就可能观察不到预期调用。</p>
+
+<h2 id="quiz">连续追问 · 把日志放到了哪一层？</h2>
+<details><summary>第一问 · 把 useCache 设成 false，为什么同一会话仍然只查一次？</summary><p>这个标志控制语句是否使用二级缓存结果。BaseExecutor 的本地缓存有自己的范围。保持其他条件不变，调用一次 clearCache 再查询，观察是否重新进入 doQuery。</p></details>
+<details><summary>第二问 · Mapper 的 methodCache 会让下一次调用拿到上一次订单吗？</summary><p>它复用方法调用相关的解析结果。查询参数仍随调用传入。要排查旧数据，重点看执行器的缓存键、会话边界和事务可见性，再看应用层是否缓存了返回对象。</p></details>
+<details><summary>第三问 · 两个 Mapper 操作同一张表，更新后另一个命名空间的二级缓存会自动清空吗？</summary><p>不能假设框架会从表名推断共享关系。检查两个映射是否引用同一缓存，以及更新语句是否要求刷新。跨入口更新频繁且无法保证失效范围时，应避免为这组查询使用二级缓存。</p></details>
+<details><summary>第四问 · 想统计数据库实际调用时间，拦截 Executor.query 合适吗？</summary><p>这个位置能测到缓存命中和整个执行器路径。若想观察真正下发的语句，可以进一步看 StatementHandler 或 JDBC 层。即使在那里计时，也可能包含网络等待、结果读取及映射。数据库内部执行耗时还要与数据库侧观测对照。</p></details>
+
+<p><a href="./dp-17-spring.html">← 上一篇 · Spring 源码</a>　<a href="./dp-00-guide.html#week">系列目录 ↑</a>　<a href="./dp-19-scenarios.html">下一篇 · 业务场景设计 →</a></p>

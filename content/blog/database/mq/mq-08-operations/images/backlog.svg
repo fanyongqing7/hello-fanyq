@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="438" viewBox="0 0 720 438" role="img" aria-labelledby="title desc">
+  <title id="title">积压从一百万笔到清空</title>
+  <desc id="desc">虚线代表立即修复，每秒净减少两千笔，在十点八分二十秒清空。实线代表两分钟后修复，积压先增至一百二十四万笔，直到十点十二分二十秒才清空。</desc>
+  <rect width="720" height="438" rx="20" fill="#faf7f0"/>
+  <g font-family="'PingFang SC','Microsoft YaHei',sans-serif" fill="#19334b">
+    <text x="30" y="45" font-size="26" font-weight="700">晚两分钟修好，晚四分钟清空</text>
+    <text x="685" y="44" font-size="18" text-anchor="end">单位　万笔</text>
+    <!-- 横向每秒 0.8 像素，纵向每万笔 1.75 像素，两个方案采用同一时间和数量刻度。 -->
+    <path d="M76 100V340H683" stroke="#72838e" fill="none" stroke-width="2"/>
+    <path d="M76 123H172V340M76 165H670M76 252.5H670" stroke="#b8c4c9" stroke-dasharray="6 5" fill="none"/>
+    <g font-size="19" text-anchor="end">
+      <text x="63" y="130">124</text><text x="63" y="172">100</text>
+      <text x="63" y="259">50</text><text x="63" y="347">0</text>
+    </g>
+    <!-- 起点相同，虚线按每秒净减两千笔估算。实线在 120 秒后才达到同一消化速度。 -->
+    <path d="M76 165L172 123L668 340H476Z" fill="#cbe8e0" opacity=".68"/>
+    <g fill="none" stroke-width="4.5">
+      <path d="M76 165L476 340" stroke="#495d85" stroke-dasharray="9 7"/>
+      <path d="M76 165L172 123" stroke="#ae482b"/>
+      <path d="M172 123L668 340" stroke="#087767"/>
+    </g>
+    <g fill="#495d85">
+      <circle cx="76" cy="165" r="6"/><circle cx="476" cy="340" r="6"/>
+    </g>
+    <circle cx="172" cy="123" r="6" fill="#ae482b"/>
+    <circle cx="668" cy="340" r="6" fill="#087767"/>
+    <g font-size="20" font-weight="600">
+      <text x="172" y="98" fill="#a14122">10:02 修复，积压达到 124 万笔</text>
+      <text x="404" y="192" fill="#00695f">修复后每秒净减 2,000 笔</text>
+    </g>
+    <g font-size="19">
+      <text x="76" y="370" text-anchor="middle">10:00</text>
+      <text x="172" y="370" text-anchor="middle">10:02</text>
+      <text x="476" y="370" text-anchor="middle">10:08:20</text>
+      <text x="697" y="370" text-anchor="end">10:12:20</text>
+      <path d="M43 404H98" stroke="#495d85" stroke-width="4" stroke-dasharray="9 7"/>
+      <text x="110" y="411">假设立即修复</text>
+      <path d="M350 404H378" stroke="#ae482b" stroke-width="4"/>
+      <path d="M378 404H406" stroke="#087767" stroke-width="4"/>
+      <text x="418" y="411">两分钟后修复</text>
+    </g>
+  </g>
+</svg>

@@ -2,11 +2,11 @@
 
 [首页](https://fanyongqing7.github.io/) · [全部文章](https://fanyongqing7.github.io/blog/) · [专题目录](https://fanyongqing7.github.io/blog/study-000-overview.html) · [RSS](https://fanyongqing7.github.io/feed.xml)
 
-个人学习博客。首页按 8 个一级分类和 38 个二级分类组织。点击一级分类可浏览整组，点击二级分类可直接看专题。归档支持按标题、摘要和标签搜索。
+个人学习博客。首页的 8 幅插画分别链接到 8 个一级分类，进入后从左侧专题目录选择二级分类，手机上目录显示在顶部。分类页支持按标题、摘要和标签搜索当前范围的文章和相关面试题。需要跨分类检索时，使用「全部文章」。
 
 ## 目录与分类
 
-每篇文章的路径是 `content/blog/<一级分类>/<二级分类>/<文章名>/index.html`。分类名称和顺序由 [分类清单](content/blog/categories.json) 决定，文件夹名与其中的 `id` 对应。
+普通文章的路径是 `content/blog/<一级分类>/<二级分类>/<文章名>/index.html`。面试文章在二级分类下按方向再分一层文件夹。分类名称和顺序由 [分类清单](content/blog/categories.json) 决定，文件夹名与其中的 `id` 对应。
 
 | 一级分类 | 目录 | 二级分类 |
 | --- | --- | --- |
@@ -19,7 +19,11 @@
 | 开发工具 | [tools](content/blog/tools/) | Git、Maven、Docker、Kubernetes、IDEA、GitHub |
 | 个人成长 | [growth](content/blog/growth/) | 面试、职业发展、学习笔记、生活随笔 |
 
-每篇文章只归入一个二级分类。成组问答（含标题里没有“面试”的题解）、面经、自测、简历与项目面试准备统一放在 [个人成长 → 面试](content/blog/growth/interview/)。在面试文章的头部注释中写入 `topic: mysql` 等技术类二级分类标识，即可按方向分组。原技术分类保留跳转入口，未指定方向的面试文章归入“综合与面经”。仅偶尔提到面试的学习笔记仍放在原技术专题。调整归属时将文章目录连同附件移动，保留文章目录名即可保持网址和图片链接不变。
+每篇文章只归入一个二级分类。成组问答、面经、自测、简历与项目面试准备统一放在 [个人成长 → 面试](content/blog/growth/interview/)。仅偶尔提到面试的学习笔记仍放在原技术专题。
+
+- 技术面试文章使用 `content/blog/growth/interview/<方向>/<文章名>/index.html`。方向采用分类清单中的技术二级分类标识，如 [Java 基础](content/blog/growth/interview/java-basics/)、[JVM](content/blog/growth/interview/jvm/)、[MySQL](content/blog/growth/interview/mysql/)。
+- 综合面经、简历和跨方向的复习资料放在 [general](content/blog/growth/interview/general/)，对应面试页的“综合与面经”。
+- 新文章按目录识别方向。旧文的 `topic` 可保留，值须与方向文件夹一致。移动时连同附件一起移动文章目录，按需同步或移除 `topic`。保留文章目录名即可保持网址和图片链接不变，原技术分类仍可跳转到对应面试分区。
 
 ## 写一篇文章
 

@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="552" viewBox="0 0 720 552" role="img" aria-labelledby="title detail">
+  <title id="title">捕获同一个异常，外层提交为何得到两种结果</title>
+  <desc id="detail">两次都从外层事务开始，左侧经过自调用，右侧经过内层 REQUIRED 代理。只有右侧在外层捕获前标记共享事务只能回滚。</desc>
+  <defs><marker id="tip" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#647686"/></marker></defs>
+  <rect width="720" height="552" rx="22" fill="#fffaf1"/>
+  <g font-family="system-ui, sans-serif" font-size="21" fill="#183153">
+    <text x="26" y="43" font-size="26" font-weight="bold">异常到达外层 catch 之前，谁先看到了它？</text>
+    <!-- 保持两列 catch 和提交时刻对齐，突出右侧在捕获之前新增的事务拦截。 -->
+    <g text-anchor="middle">
+      <text x="185" y="88" font-weight="bold">自调用</text>
+      <text x="535" y="88" font-weight="bold">经 REQUIRED 代理</text>
+      <g fill="#e6edf1">
+        <rect x="26" y="109" width="318" height="57" rx="10"/><rect x="376" y="109" width="318" height="57" rx="10"/>
+        <rect x="26" y="308" width="318" height="57" rx="10"/><rect x="376" y="308" width="318" height="57" rx="10"/>
+      </g>
+      <g fill="#ffe1cb">
+        <rect x="376" y="208" width="318" height="57" rx="10"/>
+        <rect x="376" y="415" width="318" height="77" rx="10"/>
+      </g>
+      <rect x="26" y="415" width="318" height="77" rx="10" fill="#cdeee5"/>
+      <text x="185" y="145">reserve 抛出 SoldOut</text><text x="535" y="145">reserve 抛出 SoldOut</text>
+      <text x="535" y="244" fill="#a43916">内层标记 rollback-only</text>
+      <text x="185" y="344">place 捕获，正常返回</text><text x="535" y="344">place 捕获，正常返回</text>
+      <text x="185" y="447">外层提交成功</text><text x="185" y="477">保留 2 行</text>
+      <text x="535" y="447">外层提交时发现标记</text><text x="535" y="477">实际回滚，保留 0 行</text>
+    </g>
+    <g stroke="#647686" stroke-width="2.5" fill="none" marker-end="url(#tip)">
+      <path d="M185 166V302"/><path d="M535 166V202"/><path d="M535 265V302"/>
+      <path d="M185 365V409"/><path d="M535 365V409"/>
+    </g>
+    <text x="26" y="530">右侧的 UnexpectedRollbackException 在外层方法返回后产生。</text>
+  </g>
+</svg>

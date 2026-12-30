@@ -1,0 +1,65 @@
+<!--
+title: 设计模式 09｜责任链模式中的校验顺序、短路与异常
+date: 2026-12-23
+summary: 用一笔同时缺货且被风控拒绝的订单推演处理顺序。手写可复用的校验链，对比 Servlet Filter、Spring MVC 和 Netty 的传递与返回路径。
+tags: [Java, 设计模式, 责任链模式, Spring MVC, Netty]
+-->
+<p><a href="./dp-00-guide.html">设计模式复习地图</a> · 第 09 / 21 篇</p>
+<p>用户要买三件商品，库存只剩两件，账号也触发了风控。旧版接口提示“库存不足”，重构后变成“订单暂时无法提交”。校验规则一条没少，为什么结果变了？</p>
+<blockquote><p><strong>30 秒回答</strong>　责任链模式（Chain of Responsibility）让请求沿一组有顺序的处理器传递。处理器按约定决定是否继续。经典用法可以让第一个有能力处理请求的节点接手，校验场景则常用另一种形式，每一关都要通过，首个拒绝就停止。顺序、终止条件和无人处理时的行为都属于业务契约。</p></blockquote>
+
+<h2 id="order">先指定哪条规则有优先权</h2>
+<p>原先下单方法逐个调用数量、库存、风控检查，遇到拒绝就返回。后来不同入口需要复用这些检查，分支不断被复制，有入口调换了顺序。重构时可让一个对象持有有序处理器列表，统一推进请求。下面约定数量优先，其次库存，最后才查风控。结果码只在内部使用。</p>
+<table>
+<thead><tr><th>数量 / 库存 / 风控标记</th><th>实际执行</th><th>结果</th></tr></thead>
+<tbody>
+<tr><td>0 / 2 / 拒绝</td><td>数量</td><td>INVALID_QUANTITY</td></tr>
+<tr><td>3 / 2 / 拒绝</td><td>数量 → 库存</td><td>NO_STOCK</td></tr>
+<tr><td>3 / 3 / 拒绝</td><td>数量 → 库存 → 风控</td><td>BLOCKED</td></tr>
+<tr><td>3 / 3 / 放行</td><td>数量 → 库存 → 风控</td><td>PASS</td></tr>
+</tbody>
+</table>
+<p>如果规定被限制的账号不能探测库存，就需要先做访问限制，并统一对外错误提示。换序会改变用户看到的结果、下游调用次数和可见信息。先澄清这些限制，再考虑把便宜且淘汰率高的检查提前。</p>
+
+<h2 id="handwrite">手写一条没有共享游标的链</h2>
+<p>每个节点接收只读订单快照，返回枚举结果。由外层循环持有当前位置，节点不用直接保存下一个对象。下面是校验入口，完整代码还包括装配和失败测试。</p>
+<pre><code>/** 返回首个业务拒绝原因，技术异常原样交给上层。 */
+Result check(Order order) {
+    // 缺少输入时直接报错，避免不同节点做出互相矛盾的决定。
+    Objects.requireNonNull(order, "缺少订单");
+    // 每次调用独立遍历，拒绝结束后不影响下一位用户。
+    for (var step : steps) {
+        // 节点必须明确返回结果，不能把空值当放行。
+        Result result = Objects.requireNonNull(step.apply(order), "节点未返回结果");
+        // 遇到第一项拒绝即退出，后面的远程检查也随之跳过。
+        if (result != Result.PASS) {
+            return result;
+        }
+    }
+    // 构造时已排除空链，只有所有检查通过才返回成功。
+    return Result.PASS;
+}</code></pre>
+<p>下载 <a href="./files/OrderChecks.java" download="OrderChecks.java">OrderChecks.java</a>，用 JDK 17 运行 <code>java OrderChecks.java</code>。实验把末节点换成一调用就抛异常的处理器。库存不足时仍应得到 NO_STOCK，库存足够才会报“风控不可用”。这能检出一种隐藏错误，即虽然最终返回了第一个拒绝原因，却把后续节点也全都执行了。</p>
+
+<h2 id="configuration">在 Spring 中装配与调整顺序</h2>
+<p>可以让每个校验器实现同一接口，通过构造器注入 <code>List&lt;OrderCheck&gt;</code>。Spring 6.2 <a href="https://docs.spring.io/spring-framework/docs/6.2.x/javadoc-api/org/springframework/beans/factory/annotation/Autowired.html">集合注入</a>会考虑 <code>Ordered</code> 与 <code>@Order</code>，可给数量、库存、风控分别设为 10、20、30。这个顺序描述列表中的先后，不能用来推断 Bean 的创建顺序。</p>
+<p>示例在装配时拒绝空链和空节点。生产中还要验证必需节点都在、节点无重复、存在业务先后关系的检查不会同序。不同下单入口各自组装所需列表。若运营要动态调整，先验证整份新配置，再通过 volatile 字段一次性发布只读列表引用。每个请求从头到尾使用取得的那一版。共享节点自身也不能把订单保存在字段里。</p>
+
+<h2 id="framework">源码对照 · 谁负责把请求传下去？</h2>
+<table>
+<thead><tr><th>机制</th><th>传递条件</th><th>容易漏答的返回路径</th></tr></thead>
+<tbody>
+<tr><td><a href="https://jakarta.ee/specifications/servlet/6.0/apidocs/jakarta.servlet/jakarta/servlet/FilterChain.html">Servlet FilterChain</a></td><td>过滤器调用 doFilter，进入下个过滤器或目标资源</td><td>同步调用返回时可处理响应，必须清理的资源宜用 finally 释放</td></tr>
+<tr><td><a href="https://docs.spring.io/spring-framework/docs/6.2.x/javadoc-api/org/springframework/web/servlet/HandlerInterceptor.html">Spring MVC HandlerInterceptor</a></td><td>preHandle 返回 false 时停止后续处理</td><td>同步请求中，只有 preHandle 成功且返回 true 的拦截器才参与逆序 afterCompletion。异步派发需另看生命周期</td></tr>
+<tr><td><a href="https://netty.io/4.1/api/io/netty/channel/ChannelPipeline.html">Netty 4.1 ChannelPipeline</a></td><td>入站处理器可用 ctx.fireChannelRead 把读事件交给下一入站处理器</td><td>出站 write 沿另一方向传播，不能把所有事件都画成同一条单向链</td></tr>
+</tbody>
+</table>
+<p>比如同步 MVC 请求中，A 返回 true，B 返回 false，C 尚未执行。此时不会进入控制器，负责收尾的是 A。B 自己在拒绝前获取的资源需要自行释放。这个反例能分清“调用过”和“成功通过”。</p>
+
+<h2 id="quiz">连续追问 · 校验通过之后</h2>
+<details><summary>风控接口超时，能不能当作普通拒绝？</summary><p>可以按业务约定暂时阻止下单，但内部要保留“未知”与“明确拒绝”的差别。限制调用时长，记录节点、请求标识、耗时和异常类别，按幂等条件决定是否重试。远程服务没有给出拒绝结论。</p></details>
+<details><summary>库存预检通过，为什么仍然会超卖？</summary><p>两个请求都可能看到最后一件库存。正式扣减要让“仍够用”和“执行扣减”成为一个原子操作，并检查影响行数。若前置步骤已经预占，还需设计释放与重复请求处理。</p></details>
+<details><summary>产品想一次返回所有表单错误，如何修改？</summary><p>独立的本地检查可以收集多项错误。缺失商品编号时应跳过依赖该编号的库存查询。把可并列的检查分组，组间保留前置条件，避免把所有短路一律去掉。</p></details>
+<details><summary>责任链与策略模式能否一起用？</summary><p>可以。先根据订单类型选一套校验方案，方案内部再逐关执行。前一步是<a href="./dp-07-strategy.html">选择算法</a>，后一步决定多个参与者如何接力。若总共只有两个固定检查，直接写两次条件返回可能更清楚。</p></details>
+
+<p><a href="./dp-08-template.html">← 上一篇 · 模板方法模式</a>　<a href="./dp-00-guide.html#week">系列目录 ↑</a>　<a href="./dp-10-observer.html">下一篇 · 观察者模式 →</a></p>

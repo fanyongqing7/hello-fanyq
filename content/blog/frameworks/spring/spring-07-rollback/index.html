@@ -1,0 +1,85 @@
+<!--
+title: Spring 07｜事务失效排查，为什么捕获异常后仍然回滚？
+date: 2026-12-23
+summary: 同一个 catch，第一次错误提交，第二次收到 UnexpectedRollbackException。用四次真实写库对照自调用、代理和受检异常，再排查异步、大事务与提交后发消息。
+tags: [Java, Spring, 事务回滚, Transactional, 故障排查]
+-->
+<p><a href="./spring-00-guide.html">Spring 复习地图</a> · 第 07 / 12 篇</p>
+<p>下单方法先写订单，再调用库存方法。库存不足时抛出 <code>SoldOut</code>，下单方法捕获后正常返回。第一次上线，失败订单竟然留在库里。后来团队把库存逻辑移到另一个 Bean，同一段 catch 仍然执行，外部却收到 <code>UnexpectedRollbackException</code>。面试官问，“两次明明都捕获了异常，为什么结果相反？”</p>
+<blockquote><p><strong>30 秒回答</strong>　要看异常被捕获前经过了哪个事务拦截器。自调用时只有外层拦截器，若异常在方法内被处理且资源没有回滚标记，外层会尝试提交。经过内层 REQUIRED 代理时，运行时异常先离开内层，内层可把共享事务标为只能回滚。外层 catch 无法撤销标记，正常返回后再尝试提交，管理器会回滚并报告意外回滚。</p></blockquote>
+
+<h2 id="rollback-only">把 catch 放回调用栈，画出第一位看见异常的人</h2>
+<p>先固定条件。两次都从外部经过 place 的事务代理，库存方法 reserve 也声明默认的 <code>@Transactional</code>。使用同一线程、同一 JDBC 事务管理器、同一支持事务的数据源。<code>SoldOut</code> 是业务代码主动抛出的 RuntimeException，数据库没有发生独立故障。事务管理器保持默认的参与失败处理策略。</p>
+<a href="./images/rollback.svg" target="_blank" rel="noopener"><img src="./images/rollback.svg" alt="两条路径的外层都执行 catch。自调用时异常直接回到 place，外层尝试提交成功。代理调用时内层先标记共享事务为只能回滚，外层尝试提交时实际回滚并报告意外回滚。"></a>
+<ol>
+<li><strong>目标内部调用。</strong>place 内的 <code>this.reserve()</code> 没有触发新的拦截。reserve 的 SQL 仍通过 JdbcTemplate 使用外层绑定的连接。异常直接回到 place 的 catch，事务拦截器只看见外层正常返回，出现了本应撤销的写入被提交的风险。</li>
+<li><strong>从代理进入内层。</strong>reserve 的事务拦截器加入现有事务。异常先离开 reserve，内层拦截器按默认规则请求回滚。参与者不能只撤销自己的 SQL，管理器就给共享事务打上 rollback-only 标记，然后异常才回到 place 的 catch。</li>
+<li><strong>外层完成。</strong>place 的 Java 方法体正常返回，控制权回到外层代理。它请求提交，但管理器发现物理事务只能回滚。若仍向调用者返回成功，调用者会误以为订单已存在，因此这里抛出 UnexpectedRollbackException。</li>
+</ol>
+<p>在 place 最后一行打断点，两个版本都能走到。再在 Controller 收到 place 返回值的位置打断点，第二个版本到不了。这个差异说明<strong>目标方法返回与调用代理成功返回之间还隔着事务完成阶段</strong>。将 try 只包在 reserve 周围，自然接不到稍后才产生的提交异常。</p>
+
+<h2 id="rules">受检异常、回滚规则和返回值</h2>
+<table>
+<thead><tr><th>拦截器看到的结果</th><th>常规默认处理</th><th>需要再确认的条件</th></tr></thead>
+<tbody>
+<tr><td>普通返回值，包括 false</td><td>尝试提交</td><td>是否已有回滚标记，是否由本层负责物理提交</td></tr>
+<tr><td>RuntimeException 或 Error 抛出</td><td>请求回滚</td><td>有无更具体的 noRollbackFor 规则</td></tr>
+<tr><td>IOException 等受检异常抛出</td><td>尝试提交，并将异常传给调用者</td><td>是否声明 rollbackFor，是否改变了全局默认规则</td></tr>
+<tr><td>返回时已经异常完成的 Future</td><td>Spring 6.1 起可检查其失败原因并按规则标记回滚</td><td>若当时尚未完成，后续异步失败不能撤销早已提交的事务</td></tr>
+</tbody>
+</table>
+<p>例如方法声明 <code>rollbackFor = Exception.class</code>，同时声明 <code>noRollbackFor = IOException.class</code>。离开方法的是 FileNotFoundException，它更接近 IOException，走不回滚规则。若把原异常包装成普通 RuntimeException 再抛，拦截器看到的是包装后的类型。优先使用异常类限定规则，字符串模式可能误匹配名字相似的其他异常。参见<a href="https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/rolling-back.html">声明式事务的回滚规则</a>。</p>
+<p>从 6.2 起还可以通过 <code>@EnableTransactionManagement(rollbackOn = RollbackOn.ALL_EXCEPTIONS)</code> 修改默认行为。回答“受检异常一定提交”之前，先查全局配置和具体方法的规则。即使规则要求提交，已有 rollback-only 标记或真实提交故障仍可阻止成功。</p>
+
+<h2 id="source">从异常出口查到回滚标记</h2>
+<p>使用 6.2.15 源码，先在内层的异常分支停一次，再在外层的正常返回分支停一次。检查两个作用域的状态，比把所有注意力放在最终异常堆栈上更容易定位首因。</p>
+<ol>
+<li>在 <a href="https://github.com/spring-projects/spring-framework/blob/v6.2.15/spring-tx/src/main/java/org/springframework/transaction/interceptor/TransactionAspectSupport.java">completeTransactionAfterThrowing</a> 检查方法名、异常类型和 <code>rollbackOn(ex)</code>。如果内层始终没有进入这里，先检查<a href="./spring-05-aop.html#self">实际调用接收者</a>和异常是否已被内部处理。</li>
+<li>进入 <a href="https://github.com/spring-projects/spring-framework/blob/v6.2.15/spring-tx/src/main/java/org/springframework/transaction/interceptor/RuleBasedTransactionAttribute.java">RuleBasedTransactionAttribute.rollbackOn</a>，观察哪个规则按异常继承深度胜出。找不到匹配时，回到默认的运行时异常与 Error 判断。</li>
+<li>在 <a href="https://github.com/spring-projects/spring-framework/blob/v6.2.15/spring-tx/src/main/java/org/springframework/transaction/support/AbstractPlatformTransactionManager.java">AbstractPlatformTransactionManager.processRollback</a> 区分三条路径。有保存点可以回到保存点，新事务可以物理回滚，参与已有事务时默认会调用 <code>doSetRollbackOnly</code> 标记共享资源。这里的“全局”指参与者共享的物理事务，并不要求使用分布式事务。</li>
+<li>外层正常返回后进入 <code>commit</code>。本层主动要求回滚和共享事务已被标记分别处理。最外层主动 <code>setRollbackOnly()</code> 通常按预期回滚。外层本来想提交、却发现共享事务已无法提交时，才会走本例的意外回滚路径。</li>
+</ol>
+
+<h2 id="experiment">四轮实验 · 先猜调用者看到什么，再猜库里剩几行</h2>
+<p>先按<a href="./spring-00-guide.html#lab">实验准备</a>准备依赖，下载 <a href="./files/RollbackProbe.java" download="RollbackProbe.java">RollbackProbe.java</a> 到同一目录。程序使用 Spring 的声明式事务代理和 H2 内存库。前两轮在同一张实验表分别写入订单和库存操作两行。后两轮只写一行订单，再抛出同一种 IOException。</p>
+<pre><code>java -cp "lib/*" RollbackProbe.java</code></pre>
+<pre><code>self caught=SoldOut
+self rows=2
+proxy caught=SoldOut
+proxy result=UnexpectedRollbackException
+proxy rows=0
+checked rows=1
+strict rows=0</code></pre>
+<p>前两轮调用的是同一份 reserve 实现。实验让 place 显式接收一个可选调用对象，仅为了在 <code>this</code> 与容器生成的代理之间切换，排除拆分业务代码导致的行为差异。生产代码更适合按库存职责拆分独立 Bean。两轮都能打印 caught，只有第二轮会在代理外捕获意外回滚。</p>
+<p>第三轮 checked 抛受检异常，调用者虽然接到错误，数据库里仍有一行。第四轮 strict 声明 <code>rollbackFor = IOException.class</code>，复用同一段写入逻辑，最终零行。每轮都从代理外重新查库并断言结果，测试方法本身没有包裹额外事务。</p>
+<p><strong>变式。</strong>给 reserve 加上 <code>noRollbackFor = SoldOut.class</code>，保持 place 里的 catch。先猜哪条断言会失败。代理路径不再因这个业务异常标记共享事务，外层可以提交两行，于是“必须收到意外回滚”的断言失败。这只能用来验证规则，库存不足时保留成功订单仍然违反业务约束。</p>
+
+<h2 id="diagnosis">接手一个“事务失效”问题，先看证据</h2>
+<table>
+<thead><tr><th>现场表现</th><th>如何缩小范围</th><th>下一步</th></tr></thead>
+<tbody>
+<tr><td>方法有注解，实际没有事务</td><td>检查容器是否启用了事务管理、对象是否手动 new、调用是否穿过代理、传播属性是否需要事务</td><td>在目标方法内检查 <code>isActualTransactionActive()</code>，再对照代理断点，区分已有外层事务与本层增强</td></tr>
+<tr><td>只有某个方法失效</td><td>核对代理类型、方法可见性、自调用和初始化期间调用</td><td>接口代理需要接口暴露的 public 方法。类代理要求可覆盖，private、final 不行</td></tr>
+<tr><td>抛错却留下部分数据</td><td>核对回滚规则、异常穿过的层次、独立提交、数据库表的事务支持与实际连接</td><td>逐条检查 DAO 使用的数据源和事务管理器，确认是否绕开了 Spring 的连接获取路径</td></tr>
+<tr><td>出现意外回滚</td><td>沿同一请求追查更早的异常、参与者和回滚标记设置点</td><td>优先修复首次失败，明确允许局部回滚还是必须整体撤销</td></tr>
+<tr><td>偶发失败伴随等待上升</td><td>对照事务耗时、连接池等待数、数据库锁等待和远程调用耗时</td><td>区分取不到连接、拿不到锁和外部服务响应慢，避免只把超时调大</td></tr>
+</tbody>
+</table>
+<p>可见性有版本差异。自 Spring 6.0 起，标准注解驱动配置下，类代理默认还可以处理可覆盖的 protected 和包可见方法，仍要求调用经代理进入。项目也能重新限定为只处理 public。可对照<a href="https://docs.spring.io/spring-framework/reference/data-access/transaction/declarative/annotations.html">事务注解的可见性要求</a>和 <a href="https://github.com/spring-projects/spring-framework/blob/v6.2.15/spring-tx/src/main/java/org/springframework/transaction/annotation/AbstractTransactionManagementConfiguration.java">6.2.15 的属性源配置</a>。</p>
+
+<h2 id="boundaries">下单失败、日志留痕和发送消息要分开设计</h2>
+<p><strong>订单与库存都要撤销。</strong>让库存不足异常离开事务方法，在代理外转换成接口错误。这样业务失败的原因可以保留，事务也能按规则回滚。如果业务协议必须在事务内部转成返回值，就在负责该事务的一层明确标记回滚，并测试外层最终拿到的是业务结果还是提交异常。</p>
+<p><strong>失败尝试也要审计。</strong>可让独立 Bean 使用 REQUIRES_NEW，并权衡<a href="./spring-06-transactions.html#propagation">额外连接和锁等待</a>。审计记录写入尝试编号与失败结果，避免依赖尚未提交的订单外键。审计自身失败也要定义如何处理，独立事务不保证数据库故障时仍然写入成功。</p>
+<p><strong>提交后通知。</strong><a href="https://docs.spring.io/spring-framework/reference/data-access/transaction/event.html">事务事件监听器</a>默认在 AFTER_COMMIT 处理，发布时没有事务且未开启 fallbackExecution 则不会按此方式投递。此时原事务已经结束，资源可能尚未清理，数据库修改若要独立提交需另设事务边界。若消息必须最终发出，在订单同一事务写入带唯一事件号的待发记录，由后台重试投递并让消费者按事件号幂等处理。只靠提交后回调无法覆盖提交成功后进程突然退出的空隙。</p>
+<p><strong>远程调用很慢。</strong>把等待网络的工作移出持锁区间，必要时先短事务写“处理中”，按业务号请求外部服务，再短事务按期望状态更新结果。给调用设置超时，对结果未知的请求先查单，防止重复扣款。本地事务回滚不会撤销已发出的请求、已完成的 Redis 写入或其他独立数据库的提交。</p>
+
+<h2 id="quiz">递进追问 · 一次只改变一个条件</h2>
+<details><summary>追问 1 · place 没有事务，this.reserve() 还会自动开启事务吗？</summary><p>常规代理模式下不会触发 reserve 的注解。如果也没有别的外层事务，普通自动提交连接可能在每条 SQL 执行后分别提交。先确认手上的入口对象，再谈传播。</p></details>
+<details><summary>追问 2 · 给外层追加 rollbackFor = Exception.class，可以修复第一轮吗？</summary><p>不行。第一轮中 SoldOut 已在外层方法体内被捕获，外层拦截器根本没有看到它。先改变异常如何离开边界，或根据业务要求明确标记回滚。</p></details>
+<details><summary>追问 3 · 内层换成 REQUIRES_NEW 后外层就不会回滚吗？</summary><p>内层的物理回滚不会直接标记外层。若异常没有被处理，仍继续离开外层方法，外层会按自己的规则决定是否回滚。这里区分的是异常传播与事务传播。</p></details>
+<details><summary>追问 4 · 库存操作放到 @Async 就能继续参与原事务吗？</summary><p>切到执行器线程后，原线程的 JDBC 资源不会自动跟过去。应检查代理实际执行顺序、执行线程和事务管理器。若异步任务经独立事务服务开启新事务，提交和回滚均有独立结果。即使主线程等待 Future，也不会自动合并两个事务。</p></details>
+<details><summary>追问 5 · 测试里明明已经看到两条记录，为什么结束后都消失了？</summary><p>检查测试框架是否为测试方法开启并默认回滚事务。事务内读到自己的写入不能证明提交成功。让业务边界实际结束，从不参与该事务的查询重新读，再核对是否有独立事务留下的记录。</p></details>
+<details><summary>追问 6 · 调用者收到异常，可以立刻重试创建订单吗？</summary><p>实验第三轮已证明受检异常和提交可以同时发生。提交时网络中断也可能导致结果未知。先按稳定业务键查订单与库存流水，用唯一约束或幂等记录防止重入，再区分允许重试的瞬时故障和库存不足等确定性拒绝。</p></details>
+<p>回到题库，分别用本篇的四轮结果解释<a href="./study-145-spring.html#q-855">事务失效场景</a>、<a href="./study-149-spring.html#q-876">默认回滚规则</a>和<a href="./study-149-spring.html#q-877">内部调用</a>。</p>
+<hr>
+<p><a href="./spring-06-transactions.html">← 06 事务传播</a> · <a href="./spring-00-guide.html">复习地图</a> · <a href="./spring-08-mvc.html">08 Spring MVC →</a></p>

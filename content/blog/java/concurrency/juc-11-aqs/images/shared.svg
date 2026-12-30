@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="540" viewBox="0 0 720 540" role="img" aria-labelledby="title desc">
+  <title id="title">AQS 共享模式下一次发布如何放行多名读者</title>
+  <desc id="desc">T1 和 T2 已排队。发布线程通知 T1，T1 获取成功后推进头节点，并向共享后继 T2 传递信号。</desc>
+  <defs>
+    <!-- 独立标示同步队列的前后关系与从前驱到后继的唤醒动作。 -->
+    <marker id="arrow" orient="auto" markerWidth="8" markerHeight="8" refX="7" refY="4"><path d="M0 0L8 4L0 8Z" fill="#087f74"/></marker>
+  </defs>
+  <rect width="720" height="540" rx="20" fill="#fffaf1"/>
+  <g font-family="'PingFang SC','Microsoft YaHei',sans-serif" fill="#183153" font-size="22">
+    <text x="30" y="48" font-size="27" font-weight="700">一次发布，两人通过</text>
+    <text x="688" y="46" text-anchor="end" font-size="20" fill="#526075">AQS · 共享模式</text>
+    <!-- 位置保持不变，只有节点身份和状态随时间变化。 -->
+    <text x="30" y="102" font-weight="600">① 共享节点入队，等待状态变化</text>
+    <text x="30" y="165" font-weight="600" fill="#bc4b20">state = 0</text>
+    <path d="M261 157H593 M261 297H593 M427 434H593" stroke="#8495a5" stroke-width="3"/>
+    <g text-anchor="middle">
+      <rect x="192" y="129" width="138" height="56" rx="9" fill="#183153"/>
+      <text x="261" y="165" fill="white">head</text>
+      <rect x="358" y="129" width="138" height="56" rx="9" fill="#fae1cf"/>
+      <text x="427" y="165">T1 · 等待</text>
+      <rect x="524" y="129" width="138" height="56" rx="9" fill="#fae1cf"/>
+      <text x="593" y="165">T2 · 等待</text>
+    </g>
+    <text x="30" y="233" font-weight="600">② releaseShared 通知 T1</text>
+    <text x="30" y="305" font-weight="600" fill="#087f74">state = 1</text>
+    <rect x="192" y="269" width="138" height="56" rx="9" fill="#183153"/>
+    <rect x="358" y="269" width="138" height="56" rx="9" fill="#087f74"/>
+    <rect x="524" y="269" width="138" height="56" rx="9" fill="#fae1cf"/>
+    <g text-anchor="middle">
+      <text x="261" y="305" fill="white">head</text><text x="427" y="305" fill="white">T1 · 重试</text><text x="593" y="305">T2 · 等待</text>
+    </g>
+    <path d="M261 266Q344 216 427 263" fill="none" stroke="#087f74" stroke-width="3" marker-end="url(#arrow)"/>
+    <!-- T1对应的节点成为新头，T2仍需尝试获取，后来者无须排队。 -->
+    <text x="30" y="372" font-weight="600">③ T1 成功，通知共享后继 T2</text>
+    <text x="30" y="442" font-weight="600" fill="#087f74">state = 1</text>
+    <rect x="358" y="406" width="138" height="56" rx="9" fill="#183153"/>
+    <rect x="524" y="406" width="138" height="56" rx="9" fill="#087f74"/>
+    <g text-anchor="middle">
+      <text x="261" y="442" fill="#526075">旧头离队</text>
+      <text x="427" y="442" fill="white">新 head</text><text x="593" y="442" fill="white">T2 · 重试</text>
+    </g>
+    <path d="M427 403Q510 353 593 400" fill="none" stroke="#087f74" stroke-width="3" marker-end="url(#arrow)"/>
+    <text x="30" y="511" fill="#087f74" font-weight="600">后续获取读到 1，首次尝试即可成功。</text>
+  </g>
+</svg>

@@ -1,0 +1,87 @@
+<!--
+title: Spring Boot 10｜自动配置如何找到候选，又为何让出一个 Bean？
+date: 2026-12-23
+summary: 给订单服务增加一个名字完全不同的 ObjectMapper，默认实例为什么消失了？沿 imports 清单、延迟导入、条件报告还原注册过程，再用同一套方法设计和排查自定义 Starter。
+tags: [Java, Spring Boot, 自动配置, Starter, 条件装配]
+-->
+<p><a href="./spring-00-guide.html">Spring 复习地图</a> · 第 10 / 12 篇</p>
+<p>订单服务接入了一家旧支付渠道。为了解析它的特殊字段，开发者注册了一个 <code>ordersMapper</code>。第二天有人发现，原来能按名称注入的 <code>jacksonObjectMapper</code> 消失了。两个名字明明不同，打开“允许同名 Bean 覆盖”有用吗？</p>
+<blockquote><p><strong>30 秒回答</strong>　Spring Boot 通过延迟导入读取自动配置候选，在解析配置类和注册 Bean 定义时分阶段检查条件。这里 Jackson 的默认工厂方法要求容器里还没有合适的 ObjectMapper。业务方已经提供了同类型的 Bean，默认方法就跳过注册。两个定义没有发生同名冲突。要验证，先看方法级条件报告，再核对容器里实际有哪些实例。</p></blockquote>
+
+<h2 id="entry">一个 Starter 到底做了几件事？</h2>
+<p>先拆开三份证据。构建工具的依赖树说明某个库能否进入应用。打包后的资源说明 Boot 从哪里找到配置类。容器里的定义和实例说明哪些功能真正可用。这三份证据回答的问题各不相同。</p>
+<table>
+<thead><tr><th>入口</th><th>职责</th><th>能解释的现象</th></tr></thead>
+<tbody>
+<tr><td>Starter</td><td>把一组配套依赖带到项目中，常见做法是依赖自动配置模块和客户端库</td><td>排除传递依赖后，项目仍引用 Starter，运行时却可能缺关键类</td></tr>
+<tr><td><code>@SpringBootConfiguration</code></td><td>标记主配置类，具有 Spring 配置类语义</td><td>应用可以从一个明确的主配置源开始</td></tr>
+<tr><td><code>@ComponentScan</code></td><td>发现业务包下的组件，默认从声明类所在包向下扫描</td><td>把启动类移到过深的子包，兄弟包的 Service 可能消失</td></tr>
+<tr><td><code>@EnableAutoConfiguration</code></td><td>引入自动配置选择器，同时登记自动配置基础包信息</td><td>第三方配置不在业务扫描路径内，依然能通过候选清单被导入</td></tr>
+</tbody>
+</table>
+<p>后三项组合在 <code>@SpringBootApplication</code> 上。面试官问“把第三方包加进扫描范围行不行”，先确认缺的是业务组件还是库提供的默认配置。扩大扫描可能让本应延迟处理的配置提前出现，甚至把库的内部辅助组件一同注册。写库时应把自动配置放在独立包里，明确导入它需要的组件。</p>
+
+<h2 id="source">源码定位 · 从配置类解析到一个工厂方法</h2>
+<p>跟一次 Spring Boot 3.4.13 的常规 JVM 启动。先在 Spring 的 <code>ConfigurationClassPostProcessor</code> 中观察注册表，随后沿着这四个断点走。每次只回答一个问题。</p>
+<ol>
+<li><strong>谁把候选带进来？</strong> <code>@EnableAutoConfiguration</code> 通过 <code>@Import</code> 引入 <a href="https://github.com/spring-projects/spring-boot/blob/v3.4.13/spring-boot-project/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/AutoConfigurationImportSelector.java">AutoConfigurationImportSelector</a>。它实现了 DeferredImportSelector。解析器先处理常规配置，再处理延迟导入。调试分组路径时看 <code>AutoConfigurationGroup.process</code> 调用的 <code>getAutoConfigurationEntry</code>，只在 selectImports 上打断点可能等不到。</li>
+<li><strong>候选来自哪个包？</strong> <code>getCandidateConfigurations</code> 交给 <a href="https://github.com/spring-projects/spring-boot/blob/v3.4.13/spring-boot-project/spring-boot/src/main/java/org/springframework/boot/context/annotation/ImportCandidates.java">ImportCandidates.load</a>。类加载器枚举同名清单，读取里面的全限定类名。一个应用依赖的多个 Jar 都能贡献候选，调试时记得看每份资源的来源。</li>
+<li><strong>名单为什么缩短了？</strong> 选择器去重、处理排除项、执行快速过滤，分组汇总时再排序。某些缺类候选可以直接淘汰。配置类继续交给 Spring 解析，类和方法上的其他条件还会影响定义注册。不能把第一轮筛选的长度当成最终 Bean 数。</li>
+<li><strong>谁决定默认实例是否存在？</strong> 在 <a href="https://github.com/spring-projects/spring-boot/blob/v3.4.13/spring-boot-project/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/jackson/JacksonAutoConfiguration.java">JacksonAutoConfiguration</a> 找到嵌套类 <code>JacksonObjectMapperConfiguration</code>，再看它的 <code>jacksonObjectMapper</code> 方法。没有显式指定匹配类型的 <code>@ConditionalOnMissingBean</code> 从方法返回类型推断出 ObjectMapper。条件不成立时，这个定义就不会加入注册表。</li>
+</ol>
+<p>清单路径也是一道版本题。打开 <a href="https://github.com/spring-projects/spring-boot/blob/v3.4.13/spring-boot-project/spring-boot-autoconfigure/src/main/resources/META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports">Boot 自带的清单</a>搜 Jackson，再和下面三行对照。</p>
+<table>
+<thead><tr><th>版本</th><th>注册自动配置候选的方式</th></tr></thead>
+<tbody>
+<tr><td>2.6 及之前的常见做法</td><td>在 <code>META-INF/spring.factories</code> 里使用 EnableAutoConfiguration 的全限定名作为键</td></tr>
+<tr><td><a href="https://github.com/spring-projects/spring-boot/wiki/Spring-Boot-2.7-Release-Notes#auto-configuration-registration">2.7 过渡期</a></td><td>支持新旧两种清单，重复条目会去重</td></tr>
+<tr><td><a href="https://github.com/spring-projects/spring-boot/wiki/Spring-Boot-3.0-Migration-Guide#auto-configuration-files">3.0 起</a></td><td>自动配置使用 <code>AutoConfiguration.imports</code>。被移除的是旧键注册自动配置的方式，spring.factories 的其他扩展用途仍在</td></tr>
+</tbody>
+</table>
+
+<h2 id="conditions">同一个配置类里，为什么只有一个 Bean 消失？</h2>
+<a href="./images/mapper.svg" target="_blank" rel="noopener"><img src="./images/mapper.svg" alt="两轮实验都能发现 Jackson 配置，且构建器都存在。业务方注册 ordersMapper 后，默认工厂方法的缺失条件不成立，最终只有业务实例。"></a>
+<p>“自动配置生效了”这句话范围太大。上图里两轮都能找到 ObjectMapper 的字节码，也都能拿到构建器。变化发生在一个具体的工厂方法上。它的判断输入是<strong>当时已经可见、符合条件的 Bean 定义</strong>，不需要先把每个实例都创建出来。</p>
+<table>
+<thead><tr><th>条件</th><th>它询问什么</th><th>最容易答漏的边界</th></tr></thead>
+<tbody>
+<tr><td>OnClass / OnMissingClass</td><td>当前类加载器能否找到所需类型</td><td>可选库类型如果直接出现在外层方法签名中，JVM 可能过早解析。可把相关方法隔离到带类条件的嵌套配置</td></tr>
+<tr><td>OnBean / OnMissingBean</td><td>目前有没有符合类型、名称等约束的候选</td><td>注意处理顺序、父子容器搜索范围，以及工厂方法是否暴露足够具体的类型</td></tr>
+<tr><td>OnProperty</td><td>环境中的值是否满足开关约定</td><td>默认要求存在且值不为 false。只允许显式开启时要指定 <code>havingValue="true"</code>，缺项策略看 matchIfMissing</td></tr>
+<tr><td>OnWebApplication</td><td>当前上下文是否属于相应 Web 类型</td><td>同样的类路径，强制使用非 Web 上下文后，Servlet 配置可能完全不参与</td></tr>
+</tbody>
+</table>
+<p>再追问“有两个自动配置互相依赖，怎么保证先后”。若下游用 <code>@ConditionalOnBean</code> 检查上游，就要通过 <code>@AutoConfiguration(after = …)</code> 等安排定义处理顺序。真正创建实例时的先后由依赖图及 <code>@DependsOn</code> 等决定。<a href="https://docs.spring.io/spring-boot/3.4/reference/features/developing-auto-configuration.html">官方自动配置指南</a>把这两个阶段分开说明。</p>
+
+<h2 id="experiment">对照实验 · 把默认实例换成一个不同名的实例</h2>
+<p>先按<a href="./spring-00-guide.html#lab">实验准备</a>下载依赖，把 <a href="./files/MapperChoice.java" download="MapperChoice.java">MapperChoice.java</a> 放在与 lib 平级的目录。运行前先猜第二行会出现几个 mapper，构建器还能不能取到。</p>
+<pre><code>java -cp "lib/*" MapperChoice.java</code></pre>
+<pre><code>jacksonObjectMapper | default=true | builder=true
+ordersMapper | default=false | builder=true</code></pre>
+<p>程序先独立检查 Boot 资源清单里是否有 Jackson。然后用 <code>@ImportAutoConfiguration</code> 在两个新容器中只导入这个候选，隔离其他配置。第二轮提前注册 ordersMapper，除此之外条件相同。程序同时核对类型查询结果、默认方法的 <code>ConditionEvaluationReport</code> 和构建器实例。输出里的 default 表示方法的条件是否全部通过。</p>
+<p>这个设计刻意分开验证资源和条件。只写一个显式导入的测试，即使自制 Starter 打包时遗漏清单也可能通过。测试自己的库时，还要有一轮只依赖成品 Jar、从正常应用入口触发自动配置的测试。</p>
+<p><strong>变式。</strong>把第二轮的注册名从 ordersMapper 改成 channelMapper，同步改掉名称断言。默认方法仍会退让。若只是想给接口 JSON 统一加一条序列化规则，可以先考虑提供 <code>Jackson2ObjectMapperBuilderCustomizer</code>，保留 Boot 的构建流程。若只有某个支付客户端需要特殊格式，把专用转换器限制在该客户端内部，避免改变整个应用的序列化约定。</p>
+
+<h2 id="diagnosis">排查题 · 开关明明开了，为什么没有客户端？</h2>
+<p>假设项目接入了发货 SDK，注入 <code>ShippingClient</code> 时启动失败。面试时可以按证据逐步缩小范围。</p>
+<ol>
+<li><strong>先确定丢在哪里。</strong>核对运行时依赖和成品 Jar 内的清单，检查全限定名是否仍指向旧包。合并多个 Jar 时，资源覆盖会让其中一份名单消失。</li>
+<li><strong>看条件报告。</strong>在可控的诊断环境中使用 <code>--debug</code>，从 <a href="https://docs.spring.io/spring-boot/3.4/reference/using/auto-configuration.html">条件评估报告</a>查目标类、嵌套配置、具体方法及排除项。类存在但方法缺失时，回查外层条件是否已提前跳过该分支。</li>
+<li><strong>核对实际配置。</strong>检查当前 profile 和最终属性来源。比如开关写成 <code>enabled=on</code>，却要求字符串 true，就要按<a href="https://docs.spring.io/spring-boot/3.4/api/java/org/springframework/boot/autoconfigure/condition/ConditionalOnProperty.html">属性条件匹配规则</a>推演，不能凭布尔绑定的经验猜测。</li>
+<li><strong>分开查定义、创建与注入。</strong>找到定义后，如果最深层异常是证书文件不存在，应排查工厂方法的输入。若实例已创建但注入歧义，转到<a href="./spring-02-ioc.html#selection">候选选择</a>核对限定符。全局允许覆盖解决不了这两类问题。</li>
+</ol>
+
+<h2 id="starter">换成自己写 Starter，怎么验收？</h2>
+<p>以发货客户端为例，先约定依赖齐全、业务显式启用、用户未提供客户端时才注册默认实现。通过 <code>@ConfigurationProperties</code> 绑定地址与超时，配置缺失时给出带属性名的错误。用类条件隔离可选 SDK，用方法级缺失条件保留用户的定制能力。把自动配置类的全名逐行写入成品 Jar 的这个资源。</p>
+<pre><code>META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports</code></pre>
+<p>Starter 把这个模块和需要的库引入应用。若引入一个可选集成会带来很重的依赖，可以把集成拆成单独的入口。用 Boot 测试模块的 <code>ApplicationContextRunner</code> 组合开关缺失、关闭、开启、自定义 Bean 和缺少 SDK 五种输入，分别断言候选数量、实例身份或明确的失败原因。缺类场景可用 FilteredClassLoader 构造，避免本机依赖碰巧齐全掩盖问题。</p>
+
+<h2 id="quiz">递进追问 · 用证据判断是谁让出了位置</h2>
+<details><summary>追问 1 · 删除 Starter，手动加入一模一样的运行时依赖，功能会消失吗？</summary><p>如果类、资源、配置入口与环境均相同，候选仍可被发现。Starter 主要提供方便且一致的依赖组合。先列出变动后的运行时差异，再判断会失去什么。</p></details>
+<details><summary>追问 2 · 业务 Bean 没有 @Primary，为什么默认工厂方法还是退让？</summary><p>缺失条件检查的是匹配候选是否存在。Primary 主要帮助从多个候选中选择一个。开头的实验只有一个普通业务候选，已经足以让这个缺失条件不成立。</p></details>
+<details><summary>追问 3 · 把 @Bean 返回类型声明成 Object，有什么隐患？</summary><p>实际返回的对象可能是 ShippingClient，但条件评估时未必能提前推断出来。默认实现可能也被注册。应公开足够具体的返回类型，再核对条件报告与按类型查到的定义。</p></details>
+<details><summary>追问 4 · 关闭一整个自动配置和替换一个默认 Bean，影响面相同吗？</summary><p>排除整类会连同其负责导入和定义的其他组件一起影响。替换单个 Bean 时，其他独立条件还会继续判断。可用 exclude、excludeName 或 spring.autoconfigure.exclude 排除整类，动手前先列清仍需保留的组件。</p></details>
+<details><summary>追问 5 · 把开关改成 false，已运行的默认实例会被自动销毁吗？</summary><p>这组条件参与容器构建时的定义选择。仅改变外部配置值，不会自动重跑整套注册流程。动态开关要另外设计运行时检查或明确的重建机制，并处理在途请求。</p></details>
+<details><summary>追问 6 · IDE 能启动，打包后候选彻底消失，最先查什么？</summary><p>对照两边的运行时依赖、资源路径和类加载器能枚举到的清单，再看是否被排除。若显式导入测试仍成功，恰好说明“配置类可用”和“能够被发现”需要分别验证。继续练习<a href="./study-151-spring.html#q-885">自动配置排障题</a>。</p></details>
+<hr>
+<p><a href="./spring-09-extensions.html">← 09 注解与扩展点</a> · <a href="./spring-00-guide.html">复习地图</a> · <a href="./spring-11-startup.html">11 启动流程 →</a></p>

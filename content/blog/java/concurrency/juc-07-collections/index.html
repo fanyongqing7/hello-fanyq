@@ -1,0 +1,131 @@
+<!--
+title: JUC 07｜ConcurrentHashMap 怎么用？从分段锁到桶锁
+date: 2026-12-23
+summary: ConcurrentHashMap 如何支持多线程读写？从单键更新的正确用法开始，对比 JDK 7 的 Segment 分段锁和 JDK 8 的桶级同步，再解释并发读取、扩容与原子性的边界。
+tags: [Java, JUC, ConcurrentHashMap, BlockingQueue]
+-->
+<p><a href="./juc-00-guide.html">JUC 学习地图</a> · 第 07 / 12 篇</p>
+<p><strong>ConcurrentHashMap 是允许多个线程安全读写的哈希表。</strong>它用键查找值，基本用法和 HashMap 相同。区别在于，多个线程可以同时访问同一张表，更新时也不必每次都锁住整张表。</p>
+
+<h2 id="contract">它解决什么问题？</h2>
+<p>普通 <code>HashMap</code> 不提供并发写入保证。让多个线程共用它，至少有一个线程增删映射时，需要外部同步。用 <code>Collections.synchronizedMap</code> 包装是一种办法，代价是普通读写都要竞争同一把锁。</p>
+<p><code>ConcurrentHashMap</code> 允许普通读取与更新并行，不同位置的写入通常也能同时进行。选它之前先确认需要保护的范围。<strong>一次方法调用的原子性，不能直接扩展成一串操作的原子性。</strong>这个区别决定了应该用哪一个方法。</p>
+
+<h2 id="atomic">基本用法与单键原子更新</h2>
+<pre><code>// 创建一张可以在线程间共享的表，键和值都不能为 null。
+ConcurrentHashMap&lt;String, Integer&gt; counts = new ConcurrentHashMap&lt;&gt;();
+// 写入初值并读取。这里按单线程顺序演示，读到 1。
+counts.put("k", 1);
+Integer first = counts.get("k");
+// 原子地增加计数。键存在时调用求和函数，键缺失时直接用 1 建立映射。
+int next = counts.merge("k", 1, Integer::sum);
+// 仅当当前值仍等于 next 时删除，避免删掉已变成其他值的映射。
+boolean removed = counts.remove("k", next);</code></pre>
+<p>如果只想写入指定值，用 <code>put</code>。如果要根据旧值计算新值，用 <code>merge</code> 或 <code>compute</code>。例如两个线程都先读到 0，再各自调用 put 写回 1，最终只增加了 1。改为两次 <code>merge</code>，每一次合并都基于操作生效时的值。</p>
+<table>
+<thead><tr><th>目标</th><th>方法</th><th>容易漏掉的语义</th></tr></thead>
+<tbody>
+<tr><td>不存在才写入常量</td><td>putIfAbsent</td><td>成功插入返回 null，已有映射返回旧值</td></tr>
+<tr><td>仅在缺失时计算</td><td>computeIfAbsent</td><td>函数返回 null 就不建立映射</td></tr>
+<tr><td>对旧值做条件替换</td><td>replace(k, old, next)</td><td>按值比较，无法发现 A → B → A 的中间变化</td></tr>
+<tr><td>缺失时给初值，存在时合并</td><td>merge</td><td>合并函数返回 null 会移除映射</td></tr>
+<tr><td>同时处理存在与缺失</td><td>compute</td><td>回调收到的旧值可能为 null</td></tr>
+</tbody>
+</table>
+<p>这里不允许空键或空值，<code>get(k) == null</code> 能明确表示查询时没有映射。允许空值的普通 Map 往往还需调用 <code>containsKey</code> 消除歧义。在并发环境里，第二次调用看到的状态可能已经变化。</p>
+
+<h2 id="versions">JDK 7 的分段锁与 JDK 8 的桶锁</h2>
+<p>先区分两个概念。<strong>桶</strong>是哈希表数组中的一个位置，多个键落在同一位置就发生哈希冲突。<strong>段</strong>是 JDK 7 把许多桶组织在一起形成的一张小哈希表。理解差异只需要回答一个问题，两个线程分别修改两个不同的桶，还会争同一把锁吗？</p>
+<table>
+<thead><tr><th>比较项</th><th>JDK 7</th><th>JDK 8 起的主要实现</th></tr></thead>
+<tbody>
+<tr><td>数据结构</td><td>Segment 数组，每段持有自己的桶数组和链表</td><td>一张桶数组，冲突节点组成链表或红黑树</td></tr>
+<tr><td>写入时保护什么</td><td>锁住目标段，同一段中的多个桶共用一把锁</td><td>空桶用 CAS 插入，非空桶的一般更新在桶首节点上同步</td></tr>
+<tr><td>普通 get</td><td>通常不获取段锁</td><td>通常不获取桶首监视器</td></tr>
+<tr><td>扩容范围</td><td>达到段内阈值的段独立扩容</td><td>整张表扩容，线程可以分工搬迁桶</td></tr>
+<tr><td>concurrencyLevel</td><td>参与决定段数，默认并发级别为 16</td><td>保留为初始容量估算提示，不决定锁数量</td></tr>
+</tbody>
+</table>
+<p><strong>JDK 7。</strong>在 <a href="https://github.com/openjdk/jdk7u/blob/master/jdk/src/share/classes/java/util/concurrent/ConcurrentHashMap.java">OpenJDK 7u 源码</a>里，<code>Segment</code> 继承 <code>ReentrantLock</code>。写入先根据散列值选段，再在段内定位桶。假设 T1 改段 A 的第 1 个桶，T2 改段 A 的第 5 个桶，即便没有哈希冲突，也得轮流持有段 A 的锁。若分属不同段，写入就可以并行。</p>
+<p><strong>JDK 8。</strong>在 <a href="https://github.com/openjdk/jdk8u/blob/master/jdk/src/share/classes/java/util/concurrent/ConcurrentHashMap.java">OpenJDK 8u 的 putVal</a> 中，直接定位目标桶。不同桶的普通更新不再竞争同一把段锁。所谓“桶锁”指的是需要同步时，使用当前桶首对象的监视器，并没有提前给每个桶分配一把独立的锁。源码里还能找到 Segment 类，主要是为了兼容旧的序列化格式。</p>
+<p>因此，变化的关键是<strong>缩小写入时互相阻塞的范围</strong>。如果所有键都挤在同一个桶里，写入竞争依然存在。</p>
+
+<h2 id="internals">底层实现如何保证读写安全？</h2>
+<p>以下按 JDK 17 分析。分清接口约定与具体实现，才能判断哪些结论可以跨版本使用。</p>
+<h3 id="read">get 如何看到已经发布的值</h3>
+<p>下面沿 <a href="https://github.com/openjdk/jdk/blob/jdk-17%2B35/src/java.base/share/classes/java/util/concurrent/ConcurrentHashMap.java">OpenJDK 17 的 ConcurrentHashMap.java</a> 读实现，先搜 <code>get(Object key)</code>。设数组长度为 n，<code>spread</code> 混合散列值的高低位并清除符号位，随后用 <code>(n - 1) &amp; h</code> 找桶。</p>
+<ol>
+<li><strong>桶首匹配。</strong>散列值相同，再比较键的身份或相等性，命中直接读 <code>val</code>。空桶直接返回空值。</li>
+<li><strong>普通碰撞。</strong>沿 <code>next</code> 向后走。节点的 <code>key</code> 和 <code>hash</code> 是 final 字段，<code>val</code> 和 <code>next</code> 是 volatile 字段。</li>
+<li><strong>负散列值。</strong>这是内部特殊节点的信号，转给对应的 <code>find</code>。转发节点会继续查新表。树桶在有写者或等待写者时可以改走链表，其他时候可协调读者状态查树。</li>
+</ol>
+<p>为什么仅把 <code>table</code> 声明成 volatile 还不够？这个修饰符作用于数组引用，数组元素各自的更新也需要可见性保证。继续找 <code>tabAt</code> 和 <code>setTabAt</code>，会看到 JDK 17 使用 acquire 读和 release 写访问槽位。把桶首发布和节点字段的可见性结合起来，才能解释这条读取路径。</p>
+<p><a href="https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/concurrent/ConcurrentHashMap.html">Java 17 的 API 契约</a>规定，对一个键的更新先行发生于报告该更新结果的非空读取。这保证了发布前写入的可见性，但后续若有两个线程同时修改值对象内部的普通字段，仍需另行同步。</p>
+
+<h3 id="write">put 为什么在拿到桶锁后还要检查一次</h3>
+<p>在 JDK 17 中，<code>put</code> 和 <code>putIfAbsent</code> 都会进入 <code>putVal</code>，后者把 <code>onlyIfAbsent</code> 设为真。</p>
+<ul>
+<li><strong>数组尚未分配。</strong><code>initTable</code> 利用 <code>sizeCtl</code> 协调初始化。初始化期间它可为 -1，正常运行时通常保存下一次扩容的阈值。</li>
+<li><strong>目标桶为空。</strong><code>casTabAt</code> 尝试把空槽改成新节点。成功的 CAS 是这次插入的生效点。失败表明有其他写入，循环要重新读取桶首。</li>
+<li><strong>桶内有普通节点。</strong>条件插入遇到匹配的首节点有快速返回路径。一般更新会进入 <code>synchronized (f)</code>，再核对 <code>tabAt(tab, i) == f</code>。假如 T1 等锁时 T2 已经迁移了桶，T1 拿到的只是旧节点的锁，继续改旧链可能丢掉更新。</li>
+<li><strong>冲突过多。</strong>沿普通链表追加新键时，若原链上已经遍历了 8 个节点，插入第 9 个后会尝试树化。表长小于 64 时优先尝试扩容。树桶拆分时，某一侧的节点数不超过 6 可转回链表。直接删除节点时另有树形判断，不能把 6 当成通用删除阈值。</li>
+</ul>
+
+<h3 id="resize">协作扩容时，读到旧表怎么办？</h3>
+<p>假设两个键经过扰动后的散列值是 3 和 19。旧掩码是 15，两个下标都为 3。新掩码是 31，新增的二进制位恰好等于旧容量 16。因而只需测试 <code>h &amp; 16</code>，就能把旧链分到原下标 3 或原下标加 16 的位置 19。</p>
+<a href="./images/transfer.svg" target="_blank" rel="noopener"><img src="./images/transfer.svg" alt="容量从 16 翻到 32，旧桶 3 中的两个节点按新增位分到新桶 3 和 19。新桶就绪后旧桶变成转发节点。"></a>
+<p>看 <code>transfer</code> 的顺序。参与线程通过 CAS 更新 <code>transferIndex</code>，各自领取一段桶。迁移非空普通桶时锁住旧桶首并复核，先在新表发布两个分组，再在旧槽放入携带 <code>nextTable</code> 的 <code>ForwardingNode</code>。旧表中尚未迁移的桶照常可查，已经迁移的桶为后来者提供了新入口。</p>
+<p>读线程遇到转发节点会沿它继续找，写线程看到 <code>MOVED</code> 后可以走 <code>helpTransfer</code>，条件允许时参与搬迁，再去新表重试。扩容期间 <code>sizeCtl</code> 编码了扩容标记和参与者相关计数，最后退出的迁移线程还会复查，随后切换主表引用。</p>
+
+<h3 id="limits">size 和遍历能否提供全表快照？</h3>
+<p>从 <code>addCount</code> 跟到 <code>fullAddCount</code>，可以看到基础计数和竞争下分散更新的计数单元，原理与 LongAdder 类似。<code>sumCount</code> 逐个读取它们。并发更新持续发生时，各个值可能来自不同时间点。即使某次读数刚好精确，<code>size() &lt; 100</code> 与随后插入之间仍有空隙。</p>
+<p>迭代器同样允许观察到遍历期间的一部分修改。若要求整体容量严格受限，可以把操作建模为向固定容量队列 <code>offer</code>，或用 Semaphore管理名额并覆盖失败释放路径。若要求两个键的值始终一起变化，考虑合成一个不可变对象原子替换，或让所有相关读写都遵守同一把外部锁。</p>
+
+<h2 id="experiment">实验 · 比较 get 加 put 与 merge</h2>
+<p>设键 k 对应的计数从 0 开始。T1、T2 各执行一次分步自增，下面是一种完全合法的执行顺序。</p>
+<table>
+<thead><tr><th>顺序</th><th>T1</th><th>T2</th><th>表里的值</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>get 返回 0</td><td></td><td>0</td></tr>
+<tr><td>2</td><td></td><td>get 返回 0</td><td>0</td></tr>
+<tr><td>3</td><td>put 写回 1</td><td></td><td>1</td></tr>
+<tr><td>4</td><td></td><td>put 写回 1</td><td>1</td></tr>
+</tbody>
+</table>
+<p>下载 <a href="./files/MapAtomicity.java" download="MapAtomicity.java">MapAtomicity.java</a>，用 JDK 17 在文件所在目录执行。程序使用三张独立空表，把缺失的计数当成 0，分别测试分步更新、原子合并和条件插入。</p>
+<pre><code>java MapAtomicity.java</code></pre>
+<pre><code>split=1, merged=2, winners=1
+reinserted=3</code></pre>
+<p>取出线程执行的核心几行。两个线程在同一个 <code>CyclicBarrier(2)</code> 会合，确保两个局部变量都读到了 0。</p>
+<pre><code>// 反例。两次读取之间没有写入，屏障放行后两边都会写回 1。
+int before = split.getOrDefault("k", 0);
+readDone.await(3, TimeUnit.SECONDS);
+split.put("k", before + 1);
+
+// 对照。键缺失时直接写 1，已有值时才调用求和函数，整个合并是单键原子操作。
+merged.merge("k", 1, Integer::sum);</code></pre>
+<p>合并组无论谁先到，第一次插入 1，第二次都基于已有的 1 计算出 2。条件插入组检查返回值，恰有一个线程得到 <code>null</code>。最后让合并函数返回空值删除映射，再插入 3。第二行说明“首次插入成功一次”以这条映射持续存在为前提。</p>
+<p>变式练习，移除屏障后再运行。分步组有时也会得到 2，此时原断言会失败。去掉屏障只是放宽了允许的执行顺序，不能据此证明分步写法安全。</p>
+
+<h2 id="quiz">常见追问</h2>
+<details><summary>追问 1 · 两个不同键的更新一定能并行吗？</summary><p>不一定。不同键可能落在同一个桶里。若两个线程都走桶内同步更新，先拿到桶首监视器的线程会影响另一方。首节点快速命中和空桶 CAS 则是另外的路径。</p></details>
+<details><summary>追问 2 · 两个线程同时调用 computeIfAbsent，计算函数一辈子只执行一次吗？</summary><p>没有这种终身保证。首次成功建立且一直保留非空映射时，其他调用复用该值。若回调抛错、返回 null 或映射随后被删除，下一次仍可能计算。函数应短小，避免递归修改同一张表，某些可检测的递归更新会抛异常。</p></details>
+<details><summary>追问 3 · 先拿到一个 LongAdder，再给它加一，为什么表中可能看不到增量？</summary><p>如果 T1 拿到旧累加器后，T2 删除了这个键并放入新实例，T1 加的仍是旧对象。映射更新和累加器更新各有自己的生效点。要求严格协调删除和增量时，可使用不可变计数值配合单键 merge 或 compute。</p></details>
+<details><summary>追问 4 · 旧桶可能拆成两个新桶，转发节点怎么知道要去哪边？</summary><p>转发节点保存新表引用，查找使用原本的散列值和新数组长度重新算下标。若新表也在扩容，还可以继续沿后续转发节点向前查，无需固定记录两个目的下标。</p></details>
+<details><summary>追问 5 · 能用迭代器复制一份精确的全表快照吗？</summary><p>并发写入时，复制结果可能混合多个时刻。要求某个瞬间的一致视图时，需要所有写方与快照操作协调，例如共用读写锁，或发布不可变版本。继续自测<a href="./study-024-concurrency.html#q-232">非阻塞队列与阻塞队列</a>。</p></details>
+<details id="containers"><summary>延伸阅读 · 需要快照或阻塞等待时，如何选择并发容器？</summary>
+<table>
+<thead><tr><th>容器</th><th>核心特性</th><th>容易误判的代价</th></tr></thead>
+<tbody>
+<tr><td>CopyOnWriteArrayList</td><td>迭代器持有创建时的数组快照</td><td>增删复制数组，快照内的对象仍可能被修改</td></tr>
+<tr><td>ConcurrentLinkedQueue</td><td>非阻塞，空时 poll 返回 null</td><td>无容量上限，反复空轮询会消耗 CPU</td></tr>
+<tr><td>ArrayBlockingQueue</td><td>定长数组，一把锁配两个条件</td><td>入队与出队都要争同一把锁</td></tr>
+<tr><td>LinkedBlockingQueue</td><td>链式节点，入队和出队各有锁</td><td>默认容量为 Integer.MAX_VALUE，需关注内存</td></tr>
+<tr><td>SynchronousQueue</td><td>零缓冲，生产者与消费者直接交接</td><td>无人接收时立即 offer 会失败</td></tr>
+<tr><td>PriorityBlockingQueue / DelayQueue</td><td>按优先级取出或等待延迟到期</td><td>两者都需要另行控制积压上限</td></tr>
+</tbody>
+</table>
+<p><a href="https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/util/concurrent/BlockingQueue.html">BlockingQueue 方法表</a>把失败方式分为四类。队满时，<code>add</code> 抛异常，<code>offer</code> 返回假，<code>put</code> 可中断等待，限时 <code>offer</code> 还可以超时返回。</p>
+</details>
+<hr>
+<p><a href="./juc-06-tools.html">← 06 同步工具</a> · <a href="./juc-00-guide.html">学习地图</a> · <a href="./juc-08-threadlocal.html">08 ThreadLocal →</a></p>

@@ -124,8 +124,8 @@ function readPosts(blogDir, groups) {
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
       // 系统元数据不属于博客内容，已单独校验的清单也不参与分类遍历。
       if (entry.name === ".DS_Store" || (!parts.length && entry.name === "categories.json")) continue;
-      // Git 依靠普通占位文件保留空专题目录，不将它视作正文，也不允许同名链接绕过下一步检查。
-      if (parts.length === 2 && entry.name === ".gitkeep" && entry.isFile()) continue;
+      // 二级分类和面试方向都可用普通占位文件保留空目录，拒绝同名符号链接。
+      if (parts.length >= 2 && entry.name === ".gitkeep" && entry.isFile()) continue;
       const location = path.join(directory, entry.name);
       if (entry.isSymbolicLink()) throw new Error("分类和文章目录不允许符号链接：" + location);
       if (!entry.isDirectory() || !SLUG_PATTERN.test(entry.name)) throw new Error("分类或文章目录名非法：" + location);
@@ -141,9 +141,23 @@ function readPosts(blogDir, groups) {
     for (const category of directories(groupId)) {
       // 即使二级名称存在，放错父级也会破坏汇总，因此必须在当前父级内查找。
       if (!group.children.some(child => child.id === category)) throw new Error("二级分类不存在或放错目录：" + groupId + "/" + category);
-      for (const slug of directories(groupId, category)) {
+      // 面试方向只用于整理源码，不增加站点分类。普通栏目和旧版面试文章仍直接使用文章名。
+      const articles = [];
+      for (const name of directories(groupId, category)) {
+        // 只展开清单中已有的技术方向和综合区，限制深度，避免把文章附件当作子文章。
+        if (category === "interview" && (name === "general" || topics.has(name))) {
+          // 每个方向沿用相同的目录校验，文章名不包含方向，旧书签继续有效。
+          for (const slug of directories(groupId, category, name)) {
+            articles.push({ slug, direction: name });
+          }
+        } else {
+          // 其它目录必须直接包含正文，拼错的方向不能被静默跳过。
+          articles.push({ slug: name });
+        }
+      }
+      for (const { slug, direction } of articles) {
         // 公开地址不包含分类，草稿也要预留地址，避免发布后覆盖归档、分类页或其他文章。
-        const relative = path.join(groupId, category, slug, "index.html");
+        const relative = path.join(groupId, category, direction || "", slug, "index.html");
         if (slugs.has(slug) || slug === "index" || slug === "tags" || slug.startsWith("category-")) {
           throw new Error("文章地址重复或与系统页面冲突：" + relative);
         }
@@ -158,6 +172,16 @@ function readPosts(blogDir, groups) {
         // 错放文章或拼错方向会导致面试目录缺项，构建时连同文件路径一并报告。
         if (meta.topic !== undefined && (category !== "interview" || !topics.has(meta.topic))) {
           throw new Error("面试技术方向 topic 无效或文章不在面试目录：" + relative + " (" + meta.topic + ")");
+        }
+        // 归档后以文件夹决定方向。已有 topic 必须与路径一致，综合区继续使用缺省分组。
+        if (direction) {
+          const topic = direction === "general" ? undefined : direction;
+          // 防止移动后保留了不同的旧标记，导致网页分组与源码位置不符。
+          if (meta.topic !== undefined && meta.topic !== topic) {
+            throw new Error("面试方向与 topic 不一致：" + relative + " (" + meta.topic + ")");
+          }
+          // 新文章可直接依靠方向目录归类，避免重复维护文章头和目录名。
+          if (topic) meta.topic = topic;
         }
         posts.push({ slug, group: groupId, category, file: path.join("blog", relative), ...meta, body });
       }
@@ -229,11 +253,10 @@ function tagCounts(posts) {
 
 // 依据当前页面层级生成侧栏导航。显式写出 index.html，直接从磁盘打开时也能进入目标页。
 function navItems(root, active) {
-  // 分类导航定位到首页已有的分类目录，不额外生成汇总页。
+  // 侧栏只列站内导航，分类入口直接定位到首页目录，RSS 入口保留在页脚。
   const links = [
     ["home", "index.html", "首页"], ["blog", "blog/index.html", "全部文章"],
-    ["category", "index.html#categories", "文章分类"], ["tags", "blog/tags.html", "标签"],
-    ["rss", "feed.xml", "订阅 RSS"]
+    ["category", "index.html#categories", "文章分类"], ["tags", "blog/tags.html", "标签"]
   ];
   // 图标与导航使用同一组固定键，当前栏目额外提供读屏可识别的选中状态。
   return links.map(([key, href, label]) =>
@@ -280,13 +303,12 @@ async function buildBlog(root = path.resolve(__dirname, ".."), directory = path.
     if (!Object.hasOwn(data, key)) throw new Error("模板变量缺失：" + key);
     return data[key];
   });
-  // 封面与正文由各页面分别生成，只有首页使用全屏高度。菜单统计只计入已发布的文章。
+  // 封面与正文由各页面分别生成，只有首页使用全屏高度。侧栏链接按当前页面层级生成。
   const pageData = (rootPath, active, { title, description, canonical, ogType = "website", cover, body, scenery = "", extraHead = "" }) => ({
     // 首页标签只显示站名，内页在站名前保留各自的文章或栏目标题，方便区分多个标签页。
     siteName, pageTitle: active === "home" ? siteName : escape(title) + " · " + siteName,
     description: escape(description), canonical, ogType,
     scenery, cover, coverClass: active === "home" ? "cover-home" : ogType === "article" ? "cover-inner cover-post" : "cover-inner",
-    stats: published.length + " 篇文章 · " + groups.length + " 个一级分类 · " + categories.length + " 个二级分类",
     root: rootPath, nav: navItems(rootPath, active), body, extraHead, year: String(new Date().getFullYear())
   });
 
@@ -294,7 +316,7 @@ async function buildBlog(root = path.resolve(__dirname, ".."), directory = path.
   const allCategories = [...groups, ...categories];
   const categoryById = new Map(allCategories.map(category => [category.id, category]));
   const postsByCategory = new Map(allCategories.map(category => [category.id, []]));
-  // 面试页按技术方向组织锚点，未指定方向的面经和备考资料单独汇总。技术页只引用这些锚点。
+  // 协同生成面试总页和各技术页的题目直链。综合面经只收录在面试栏目。
   const interviews = new Map(categories.map(category => [category.id, []]));
   for (const post of published) {
     // 一篇文章仅属于一个二级分类，在所属一级分类的汇总页也只出现一次。
@@ -303,23 +325,22 @@ async function buildBlog(root = path.resolve(__dirname, ".."), directory = path.
     // 只在面试列表内分组，不把文章再次计入原技术分类或归档。
     if (post.category === "interview") interviews.get(post.topic || "interview").push(post);
   }
-  // 分类详情页区分本栏文章和可跳转的面试文章，切换导航使用紧凑文案。
-  const counts = (item, compact = false) => {
-    const total = postsByCategory.get(item.id).length;
-    let related = 0;
-    // 综合面试已经计入个人成长，只有技术方向需要另行提示相关的面试篇数。
-    for (const child of item.children || [item]) {
-      if (child.id !== "interview") related += interviews.get(child.id).length;
-    }
-    // 没有相关面试文章时沿用普通分类的计数规则，空栏目显示待更新。
-    if (!related) return compact ? (total || "待更新") : total + " 篇文章";
-    // 尚未发布普通笔记的技术专题也应清楚标明面试入口和篇数。
-    if (!total) return compact ? "面试 " + related : related + " 篇面试文章";
-    // 既有手册又有问答时，明确显示两类内容的独立数量。
-    return total + (compact ? " 篇" : " 篇文章") + " · 面试 " + related;
+  // 题目按标题与日期紧凑排列，普通技术页不把相关问答标作本栏文章。
+  const interviewRows = (entries, grouped) => {
+    // 两处列表使用相同的检索字段。面试总页保留标题标记供已有目录和文章索引使用。
+    const rows = entries.map(post => {
+      // 额外字段只进入已转义的搜索属性，读者点击标题或日期均可直达同一篇原文。
+      const search = escape([post.title, post.summary, ...post.tags].join(" "));
+      const link = `<a href="./${post.slug}.html" class="interview-link"><span>${escape(post.title)}</span><time datetime="${post.date}">${post.date}</time></a>`;
+      return `<li data-search="${search}">${grouped ? '<h4 class="post-title">' + link + '</h4>' : link}</li>`;
+    });
+    return '<ol class="interview-list">' + rows.join("\n") + '</ol>';
   };
-  // 只有归档和分类页输出具体文章，两者的正文、分类和标签链接均相对于 blog 目录。
-  const postRows = (items, heading = "h2") => items.map(post => {
+
+  // 归档和分类页共用文章行，专题页在文章分区下使用四级标题，省略重复的分类与摘要前缀。
+  const postRows = (items, inCategory = false) => items.map(post => {
+    // 各行共享原有相对地址与搜索数据，切换布局不影响归档筛选。
+    const heading = inCategory ? "h4" : "h2";
     // 每篇文章的标题与“阅读全文”共用地址，搜索数据继续包含标题、可选摘要和全部标签。
     const href = "./" + post.slug + ".html";
     const search = [post.title, post.summary, ...post.tags].join(" ");
@@ -329,17 +350,17 @@ async function buildBlog(root = path.resolve(__dirname, ".."), directory = path.
     return `<li class="post-row" data-post-row data-tags="${escape(post.tags.join("|"))}" data-search="${escape(search)}">
       <${heading} class="post-title"><a href="${href}">${escape(post.title)}</a></${heading}>
       <div class="post-meta">
-        <time datetime="${post.date}"><svg aria-hidden="true"><use href="#i-clock"/></svg>发表于 ${post.date}</time>
-        <a href="./category-${post.category}.html"><svg aria-hidden="true"><use href="#i-category"/></svg>${escape(categoryById.get(post.category).name)}</a>
+        <time datetime="${post.date}"><svg aria-hidden="true"><use href="#i-clock"/></svg>${inCategory ? "" : "发表于 "}${post.date}</time>
+        ${inCategory ? "" : `<a href="./category-${post.category}.html"><svg aria-hidden="true"><use href="#i-category"/></svg>${escape(categoryById.get(post.category).name)}</a>`}
         ${tags ? '<span><svg aria-hidden="true"><use href="#i-tags"/></svg>' + tags + '</span>' : ""}
       </div>
-      ${post.summary ? '<p class="post-summary">摘要：' + escape(post.summary) + '</p>' : ""}
-      <a class="read-more" href="${href}" aria-label="阅读全文：${escape(post.title)}">阅读全文 »</a>
+      ${post.summary ? '<p class="post-summary">' + (inCategory ? "" : "摘要：") + escape(post.summary) + '</p>' : ""}
+      <a class="read-more" href="${href}" aria-label="阅读全文：${escape(post.title)}">阅读全文 ${inCategory ? "→" : "»"}</a>
     </li>`;
   }).join("\n");
   const tagChips = tags => '<a class="tag-chip" data-tag="" href="./index.html">全部</a>' + tags.map(([tag, count]) => '<a class="tag-chip" data-tag="' + escape(tag) + '" href="?tag=' + encodeURIComponent(tag) + '">' + escape(tag) + '<span class="tag-count">' + count + "</span></a>").join("");
 
-  // 首页只展示主题目录和汇总入口，不将单篇文章的标题、摘要或链接写入首页 HTML。
+  // 生成首页封面和一级目录。专题入口统一放在各自的分类页，首页无需脚本展开。
   const renderHome = () => {
     // 仅首页加载轮播插画，内页继续使用一张短封面。图片说明用于生成可访问的选图按钮。
     const scenery = `
@@ -358,33 +379,27 @@ async function buildBlog(root = path.resolve(__dirname, ".."), directory = path.
       <a class="scroll-down" href="#categories" aria-label="浏览文章分类">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
       </a>`;
-    // 两级入口全部使用普通链接，读者从首页就能直接打开任一专题，无需先展开菜单。
+    // 每个大类只输出一个整格链接，插画和标题共用焦点，键盘及触屏都可直接进入汇总页。
     const directory = groups.map(group => {
-      // 首页专题只展示名称，普通文章和面试文章的数量留在对应分类页。
-      const links = group.children.map(child => {
-        return `<a class="category-item" data-category="${child.id}" href="./blog/category-${child.id}.html">${escape(child.name)}</a>`;
-      }).join("");
-      // 一级分类标题和各二级入口互相独立，避免嵌套链接影响键盘和触屏访问。
-      return `<section class="category-card" data-category="${group.id}" id="group-${group.id}" aria-labelledby="title-${group.id}">
-        <div class="category-intro">
-          <h3 id="title-${group.id}"><a class="category-title" href="./blog/category-${group.id}.html">${escape(group.name)}</a></h3>
-        </div>
-        <div class="category-items">${links}</div>
-      </section>`;
+      // 保留分类页返回目录时使用的分组锚点，按稳定标识选取插画，名称作为纯文本输出。
+      return `<h3 class="category-card" data-category="${group.id}" id="group-${group.id}">
+        <a class="category-title" id="title-${group.id}" href="./blog/category-${group.id}.html"><span>${escape(group.name)}</span></a>
+      </h3>`;
     }).join("");
-    // 通过目录标题旁的归档链接浏览全部博文。
+    // 标题下的笔触仅作装饰，归档链接独立于分类网格，始终可直接浏览全部文章。
     const body = `
 <section id="categories" aria-labelledby="category-title">
   <div class="category-heading">
-    <h2 id="category-title">文章分类</h2>
+    <h2 id="category-title">文章分类<svg aria-hidden="true" viewBox="0 0 128 13"><path d="M3 9Q57 -1 124 6Q63 5 15 11" fill="currentColor"/></svg></h2>
     <a class="all-posts" href="./blog/index.html">全部文章 →</a>
   </div>
   <div class="category-grid">${directory}</div>
 </section>`;
-    // 保留原首页地址和供搜索引擎使用的站点简介。
+    // 仅首页加载两屏布局，避免覆盖文章和分类页共用的阅读栏与页脚样式。
     return page(pageData("./", "home", {
       description: "个人学习博客。记录 Java、系统设计、AI 工程和日常思考。",
       canonical: SITE,
+      extraHead: '<link rel="stylesheet" href="./assets/home.css">',
       scenery, cover, body
     }));
   };
@@ -428,63 +443,100 @@ async function buildBlog(root = path.resolve(__dirname, ".."), directory = path.
     }));
   };
 
-  // 一级页默认汇总该组的全部文章，二级页只显示当前专题，两个层级共用切换导航。
+  // 面试总页沿用分组和书签，技术页只关联题目链接，避免重复计入普通文章或归档。
   const renderCategory = (group, current = group) => {
     const posts = postsByCategory.get(current.id);
-    const title = escape(current.name);
-    // 页面标题保留父子关系，直接从搜索引擎进入时也能返回该组或选择其他专题。
-    const parent = group === current ? "" : `<a href="./category-${group.id}.html">${escape(group.name)}</a> · `;
-    const links = [group, ...group.children].map(item => {
-      // 选中的标题同时标注给读屏器；空分类仍然可切回其他有文章的专题。
-      const active = current.id === item.id ? ' aria-current="page"' : "";
-      const label = item === group ? "全部" : escape(item.name);
-      return `<a href="./category-${item.id}.html"${active}>${label}<span>${counts(item, true)}</span></a>`;
-    }).join("");
-    // 面试页显示完整的分组目录。技术分类只提供当前范围内的跳转，普通笔记仍按日期列出。
+    const parent = current === group;
     const isInterview = current.id === "interview";
-    // 面试本身也是二级分类，用 Set 将综合区置顶并去重，其他方向保留配置顺序。
-    const directions = isInterview ? new Set([current, ...categories]) : current.children || [current];
-    const shortcuts = [];
+    const home = "../index.html#group-" + group.id;
+    const name = escape(group.name);
+    // 目录与正文共用唯一的当前专题。数量只出现在内容分区，不影响窄屏标签的宽度。
+    const links = [group, ...group.children].map(item => {
+      // 一级分类对应“全部”，同时保留空专题的真实静态地址和键盘焦点。
+      const active = current === item ? ' aria-current="page"' : "";
+      return `<a href="./category-${item.id}.html"${active}>${item === group ? "全部" : escape(item.name)}</a>`;
+    }).join("");
+    const rail = `<aside class="category-rail" data-category="${group.id}">
+  <a class="category-emblem" href="./category-${group.id}.html" aria-label="${name}全部文章">专题目录</a>
+  <button type="button" hidden aria-label="向前浏览专题"></button>
+  <nav class="category-switch" aria-label="${name}专题">${links}</nav>
+  <button type="button" hidden aria-label="向后浏览专题"></button>
+</aside>`;
+
+    // 一级页按原有的归档顺序合并各个技术方向。综合面经没有 topic，不会重复进入个人成长。
+    let related = [];
+    if (parent) {
+      const topics = new Set();
+      // 只接受本组的二级标识，避免同名标签或标题相似的题目跨组混入。
+      for (const child of group.children) topics.add(child.id);
+      // 精简站点可以没有面试栏目，此时按空列表处理。
+      related = (postsByCategory.get("interview") || []).filter(post => topics.has(post.topic));
+    } else if (!isInterview) {
+      // 普通二级页直接使用该方向的公开题目，面试总页则只展示下方完整分组。
+      related = interviews.get(current.id);
+    }
+
     const sections = [];
-    for (const direction of directions) {
-      // 综合区放在最前面，仅在面试页出现一次，个人成长汇总页已有全部面试文章。
-      if (direction.id === "interview" && direction !== current) continue;
-      const entries = interviews.get(direction.id);
-      // 没有公开题目的专题不生成空链接，防止草稿或空文件夹产生无效锚点。
-      if (!entries.length) continue;
-      const label = direction.id === "interview" ? "综合与面经" : escape(direction.name);
-      const anchor = "topic-" + direction.id;
-      const href = (isInterview ? "" : "./category-interview.html") + "#" + anchor;
-      shortcuts.push(`<a href="${href}">${label}<span>${entries.length} 篇</span></a>`);
-      // 各方向共用文章模板，标题降一级以保持目录层次，长列表可随时返回技术方向索引。
-      if (isInterview) {
+    if (isInterview) {
+      // 综合区置顶，Set 保证面试栏目自身只遍历一次。每个方向保留原来的深链接地址。
+      const shortcuts = [];
+      for (const direction of new Set([current, ...categories])) {
+        const entries = interviews.get(direction.id);
+        // 没有已发布文章的方向不生成空分区或无效锚点。
+        if (!entries.length) continue;
+        const label = direction === current ? "综合与面经" : escape(direction.name);
+        const anchor = "topic-" + direction.id;
+        shortcuts.push(`<a href="#${anchor}">${label}<span>${entries.length} 篇</span></a>`);
         sections.push(`<section class="interview-topic" id="${anchor}">
-  <div class="category-heading"><h2>${label}</h2><a class="all-posts" href="#topics">返回目录 ↑</a></div>
-  <ol class="post-list" aria-label="${label}">${postRows(entries, "h3")}</ol>
+  <div class="category-heading"><h3>${label}</h3><a class="all-posts" href="#topics">返回目录 ↑</a></div>
+  ${interviewRows(entries, true)}
+</section>`);
+      }
+      // 搜索时目录与各个分区一起过滤，避免跳转到已经隐藏的结果。
+      if (shortcuts.length) sections.unshift(`<nav class="topic-links" id="topics" aria-label="面试专题">${shortcuts.join("")}</nav>`);
+    } else {
+      // 长文章列表提供同页面试入口。只有题目时，直接以面试列表开头。
+      if (posts.length) {
+        const jump = posts.length > 2 && related.length ? '<a class="skip-interviews" href="#related">跳到面试专题 ↓</a>' : "";
+        sections.push(`<section class="category-posts">
+  <h3><svg aria-hidden="true"><use href="#i-read"/></svg>文章<span class="category-count">${posts.length}</span>${jump}</h3>
+  <ol class="post-list" aria-label="博客文章">${postRows(posts, true)}</ol>
+</section>`);
+      }
+      // 链接直达正文，同时允许从区块标题回到面试总目录或原方向的固定锚点。
+      if (related.length) {
+        const target = parent ? "topics" : "topic-" + current.id;
+        sections.push(`<section class="related-interviews" id="related">
+  <h3><a href="./category-interview.html#${target}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 10h8m-8 4h5M3 17C-1 9 4 3 12 3c6 0 10 4 10 9 0 6-6 10-14 8l-5 2 1-4Z"/></svg>面试专题<span class="category-count">${related.length}</span></a></h3>
+  ${interviewRows(related, false)}
 </section>`);
       }
     }
-    // 单独的技术页即使没有普通笔记也能直接查看相应题目，完全没有内容时才显示空状态。
-    const directory = shortcuts.length ? `<nav class="topic-links" id="topics" aria-label="面试专题">
-  <h2>${isInterview ? "面试专题" : "前往面试专题"}</h2>
-  <div class="category-switch">${shortcuts.join("")}</div>
-</nav>` : "";
-    // 已分组的面试文章不再重复渲染总表，其余分类保留普通文章列表。
-    if (!isInterview && posts.length) sections.push('<ol class="post-list" aria-label="博客文章">' + postRows(posts) + "</ol>");
-    const count = counts(current);
+
+    // 搜索仅在有可筛选内容并且脚本已就绪时显示。无脚本下目录、正文和分区均为原生链接。
+    const search = sections.length ? `<label class="category-search" hidden>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16.5 16.5 21 21M18 10.5a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0Z"/></svg>
+    <input type="search" data-category-search aria-label="搜索当前分类" placeholder="搜索当前分类">
+  </label>` : "";
     const body = `
-<nav class="category-switch" aria-label="${escape(group.name)}分类">${links}</nav>
-${directory}${directory || posts.length ? sections.join("\n") : '<p class="empty">这个分类还没有文章。</p>'}
-<nav class="category-nav" aria-label="分类导航">
-  <a href="../index.html#group-${group.id}">← 文章分类</a>
-  <a class="all-posts" href="./index.html">全部文章 →</a>
-</nav>`;
-    // 使用稳定的分类 ID 生成唯一网址，分类改名无需修改引用。
+${rail}
+<div class="category-content">
+  <div class="category-toolbar"><h2>${parent ? "全部专题" : escape(current.name)}</h2>${search}</div>
+  ${sections.length ? sections.join("\n") : '<p class="empty">这个分类还没有文章。</p>'}
+  <p class="empty" role="status" data-category-empty hidden>没有找到匹配的内容</p>
+  <nav class="category-nav" aria-label="分类导航">
+    <a href="${home}">← 文章分类</a>
+    <a class="all-posts" href="./index.html">全部文章 →</a>
+  </nav>
+</div>`;
+    // 页面标签和收录描述保留专题名称。头图只展示上级名称与返回图鉴的路径。
+    const count = [posts.length || !related.length ? posts.length + " 篇文章" : "", related.length ? related.length + " 篇面试文章" : ""].filter(Boolean).join("，");
     return page(pageData("../", "category", {
       title: current.name,
-      description: (group === current ? "" : group.name + " · ") + current.name + "，" + count + "。",
+      description: (parent ? "" : group.name + " · ") + current.name + "，" + count + "。",
       canonical: SITE + "blog/category-" + current.id + ".html",
-      cover: `<h1>${title}</h1><p>${parent}${count}</p>`,
+      cover: `<a href="${home}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>文章分类</a><h1>${name}</h1>`,
+      extraHead: '<link rel="stylesheet" href="../assets/category.css">\n  <script src="../assets/category.js" defer></script>',
       body
     }));
   };

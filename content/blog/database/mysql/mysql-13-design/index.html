@@ -1,0 +1,83 @@
+<!--
+title: MySQL 13｜订单表与流水表设计，哪些业务规则应该写进唯一索引？
+date: 2026-12-23
+summary: 从下单重试、部分退款和重新绑定三个例子选择主键、业务键与字段类型。用临时表验证软删除唯一约束，推演冷热迁移中的并发更新。
+tags: [MySQL, 表结构设计, 主键, 唯一索引, 数据归档]
+-->
+<p><a href="./mysql-00-guide.html">复习地图</a> · 第 13 / 15 篇</p>
+<blockquote><p><strong>30 秒回答</strong>　先说清一行代表什么、哪种重复必须拒绝、哪些查询最频繁。订单主键定位一行，下单请求号防重，渠道流水号识别一次外部收款。订单表保留当前状态，流水表记录每次金额变化。用查询路径设计索引，用真实的重复请求、部分退款和归档后重试验证约束。</p></blockquote>
+
+<h2 id="model">订单 42 支付 100 元，又退了两次款</h2>
+<p>设单一商户、单一币种、每单一次全额收款，允许多次部分退款。用户 7 在结算页请求 R8 超时，重试后仍应只得到订单 42。渠道流水 P9 支付 100 元，退款 F1 与 F2 各退 20 元。若只存一个 <code>paid</code> 布尔值，就无法回答“净额多少、哪一次退款被重复执行”。</p>
+<table>
+<thead><tr><th>表及行的含义</th><th>主要字段与约束</th><th>怎样验证</th></tr></thead>
+<tbody>
+<tr><td>orders，一笔订单</td><td>主键 id，user_id、request_id、请求摘要、status、amount、created_at。唯一键 (user_id, request_id)</td><td>用户 7 重试 R8 查回订单 42。相同键换了商品或金额应明确报冲突</td></tr>
+<tr><td>order_items，一条成交明细</td><td>唯一键 (order_id, line_no)，sku_id、成交单价、数量、优惠分摊与名称快照</td><td>同一 SKU 分属两种促销时，可有两个行号。商品改名不影响历史账单</td></tr>
+<tr><td>payment_events，一次已入账变更</td><td>主键 id，order_id、channel、event_type、event_no、delta、occurred_at。唯一键 (channel, event_type, event_no)，另按订单和时间查流水</td><td>P9、F1、F2 三条分别为 +100、−20、−20。F1 重放不新增，净额仍为 60</td></tr>
+</tbody>
+</table>
+<p>这里要求渠道在每类事件内提供稳定唯一的业务流水号。若仅在某个商户下唯一，索引必须加入商户维度。若退款共享原付款号，改用独立退款单号。一次回调的投递 ID 可能每次都不同，不能拿它代替业务流水号。</p>
+<p>将本次入账与订单状态推进放在同一事务中。不同退款号都合法时，还要防止累计超退。可在订单上保存已退款金额，用带余额条件的更新串行检查并推进，写流水失败就一起回滚。历史差错用带原流水引用的冲正记录更正，保留可核对的来龙去脉。</p>
+
+<h2 id="keys">为什么主键、业务单号和幂等键要分开考虑？</h2>
+<p>主键决定 <a href="https://dev.mysql.com/doc/refman/8.4/en/innodb-index-types.html">InnoDB 聚簇索引</a>的组织顺序。二级索引记录还需要主键列。假设 1,000 万行、4 个不含主键列的二级索引，把 8 字节 BIGINT 换成 16 字节二进制 UUID，单算额外键值就约多 <strong>320 MB</strong>（8 × 4 × 1,000 万），实际页占用还受填充率、记录头和压缩影响。</p>
+<table>
+<thead><tr><th>候选主键</th><th>适用条件</th><th>追问时要补的代价</th></tr></thead>
+<tbody>
+<tr><td>BIGINT 自增</td><td>单库中短小、通常在索引右侧追加</td><td>并发写可能争用热点页。<a href="https://dev.mysql.com/doc/refman/8.4/en/innodb-auto-increment-handling.html">回滚、冲突或批量预分配</a>会留空号，取号顺序也不能证明提交顺序</td></tr>
+<tr><td>随机 UUID，例如 v4</td><td>多节点独立生成，二进制存储可缩短文本形式</td><td>插入位置分散，可能修改更多冷页并触发页分裂。带时间顺序的 UUID 需另看生成器和字节布局</td></tr>
+<tr><td>雪花 ID</td><td>跨节点生成，整体随时间增长，便于分布式订单引用</td><td>保障节点号独占，处理时钟回拨与同一时间单位序号耗尽。不同机器间不保证严格按提交排序</td></tr>
+</tbody>
+</table>
+<p>同一订单号可同时担任主键和业务标识，前提是它短、稳定且唯一。请求号则要在第一次提交前由调用方生成并跨重试复用。若每次重试都重新发号，再好的全局 ID 也能生成两笔合法的新订单。</p>
+
+<h2 id="fields">把读写路径翻译成列和索引</h2>
+<ul>
+<li><strong>金额。</strong>本例用 <a href="https://dev.mysql.com/doc/refman/8.4/en/precision-math-decimal-characteristics.html">DECIMAL(18,2)</a> 配合 Java BigDecimal，约定两位小数和分摊舍入规则。若改用整数分，确定换算位置并检查乘法、累计值是否越界。多币种要同时存币种与精度约定。</li>
+<li><strong>状态和时间。</strong>订单金额、业务请求号、状态均非空，尚未支付的 <code>paid_at</code> 可空。时间统一约定时区和精度。若渠道号区分大小写，用与渠道契约匹配的排序规则或二进制类型，避免把 A7 与 a7 当成一笔。</li>
+<li><strong>索引。</strong>“某用户最近 20 单”按 <code>(user_id, created_at, id)</code> 验证倒序读取。若经常先筛支付状态，比较 <code>(user_id, status, created_at, id)</code>。无状态条件时后一索引先按状态分组，未必能直接给出跨状态的时间顺序。用两种真实查询比较扫描量和写入代价。</li>
+<li><strong>冗余与拆分。</strong>成交单价是历史事实，不应跟随商品表调价。已退金额属于可由流水重算的冗余值，明确更新事务并定期对账。低频大字段如扩展快照可移到以订单 ID 为键的详情表，列表只查所需列，权衡详情页额外访问。</li>
+</ul>
+
+<h2 id="soft-delete">动手验证 · 解绑两次以后，还能重新绑定吗？</h2>
+<p>换一个允许复用业务键的场景。同一用户对同一商品最多只有一条有效订阅，取消后可再订，历史取消记录都保留。唯一键 <code>(user_id, sku_id, deleted)</code> 只能容纳一条已删除记录，第二次取消会冲突。换成可空的 <code>deleted_at</code>，多条有效记录又都可能带 NULL。</p>
+<p>在单独练习库的新连接中运行下面的例子，需要临时表权限。在 <a href="https://dev.mysql.com/doc/refman/8.4/en/create-table-generated-columns.html">生成列</a>里让有效记录取固定值 1，历史记录取 NULL。利用 <a href="https://dev.mysql.com/doc/refman/8.4/en/create-index.html">UNIQUE 允许多个 NULL</a> 的规则，只限制有效记录。</p>
+<pre><code>-- 建立会话级练习表。若建表失败请停下，避免后续操作命中同名对象。
+CREATE TEMPORARY TABLE review_subscription (
+    id BIGINT PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    sku_id BIGINT NOT NULL,
+    deleted_at DATETIME NULL,
+    -- 取消时自动释放唯一键位置，历史行仍能按 id 追查。
+    active_slot TINYINT GENERATED ALWAYS AS
+        (CASE WHEN deleted_at IS NULL THEN 1 ELSE NULL END) STORED,
+    UNIQUE KEY uq_one_active (user_id, sku_id, active_slot)
+) ENGINE=InnoDB;
+
+-- 同一用户先后取消两次，现在第三次订阅有效。三行都应插入成功。
+INSERT INTO review_subscription (id, user_id, sku_id, deleted_at)
+VALUES (1, 7, 42, '2026-11-01 09:00:00'),
+       (2, 7, 42, '2026-12-01 09:00:00'),
+       (3, 7, 42, NULL);
+
+-- 预期历史共 3 行，其中仅 1 行占用有效位置。COUNT(列) 跳过 NULL。
+SELECT COUNT(*) AS total_rows, COUNT(active_slot) AS active_rows
+FROM review_subscription;</code></pre>
+<p>反例可单独尝试把第 2 行的 <code>deleted_at</code> 改回 NULL。因为第 3 行已占用 <code>(7,42,1)</code>，预期出现重复键错误，业务应报告“已有有效订阅”。关闭练习连接即可释放临时表。支付流水往往需要永久防重，不能照搬这套可复用规则。</p>
+
+<h2 id="archive">一笔两年前的订单今天发生售后，应该去哪找？</h2>
+<ol>
+<li><strong>定义冷数据。</strong>例如完结超过 180 天且无争议的订单可归档。180 天是本例的业务约定，创建早但仍未履约的订单留在热库。保留订单号到归档位置的查找路径，以及必要的防重记录。</li>
+<li><strong>复制并验证。</strong>按有索引的时间和主键小批读取，记录版本号和进度。幂等写入冷库，核对订单、明细、流水净额与版本。复制中若发生退款，必须重取新版本并核对关联表，约定任一相关变更都推进订单版本。</li>
+<li><strong>切换归属。</strong>在热库短事务中按版本和最终状态做条件变更。版本不符就放弃本轮，成功后所有写路径都要检查归属。保留观察期、对账并确认可恢复，再按策略清理热副本。售后需要修改时，先按同一套版本校验恢复到可写层，或追加专门的售后流水。</li>
+</ol>
+
+<h2 id="quiz">口述练习 · 用反例检验表结构</h2>
+<details><summary>索引建在 (user_id, request_id)，但 request_id 允许为空，两次未传请求号的下单能被挡住吗？</summary><p>不能依赖这个索引拦住两次 NULL。需要幂等的接口应要求有效请求号，服务端拒绝空值，数据库也设非空约束，并明确唯一范围。</p></details>
+<details><summary>订单 42 已有两笔 20 元退款，又同时收到两笔不同编号的 50 元退款。唯一索引够吗？</summary><p>两笔退款号都不同，去重无法阻止累计退款超过 100 元。在同一事务中用订单行的条件更新判断剩余额度，成功一笔后只剩 10 元，另一笔不能继续入账。</p></details>
+<details><summary>回滚后自增 ID 跳了一个号，订单数应如何统计？</summary><p>按业务口径和一致性要求统计实际记录，例如支付成功的订单数。最大 ID 既包含空号，也不反映删除、回滚或未支付状态。</p></details>
+<details><summary>旧订单移走后，同一请求号重试，热库唯一索引还能防重吗？</summary><p>原行离开热库就释放了唯一索引项。防重时限若更长，要保留独立幂等记录或可查询的全局登记，约定过期语义并返回原订单位置。</p></details>
+<p>回到原题 · <a href="./study-111-mysql.html#q-706">自增跳号</a> · <a href="./study-174-distributed.html#q-1043">雪花 ID</a> · <a href="./study-175-performance.html#q-1070">冷热迁移</a></p>
+<hr>
+<p><a href="./mysql-12-sharding.html">← 12 分库分表</a> · <a href="./mysql-00-guide.html">复习地图</a> · <a href="./mysql-14-sql.html">14 SQL 手写题 →</a></p>

@@ -1,0 +1,81 @@
+<!--
+title: Spring Boot 11｜从 run 到 Ready，为什么端口通了订单还不能接？
+date: 2026-12-23
+summary: 沿 SpringApplication.run 和 refresh 追踪环境、容器、内嵌 Tomcat 与 Runner。用启动事件还原一次预热失败，区分端口监听、进程存活和业务就绪，最后定位启动慢与停机丢请求。
+tags: [Java, Spring Boot, 启动流程, Tomcat, 生命周期]
+-->
+<p><a href="./spring-00-guide.html">Spring 复习地图</a> · 第 11 / 12 篇</p>
+<p>订单服务发布新版本，运费规则在启动时从配置中心加载。日志先打印 Tomcat 已启动，再打印应用 Started。此时流量进来，第一单却找不到规则。几秒钟后进程又因为预热失败退出。面试官问，这三件事可能在同一次正常的启动流程里依次发生吗？</p>
+<blockquote><p><strong>30 秒回答</strong>　可能。SpringApplication 先准备环境、创建并配置上下文，再调用 refresh。常见的内嵌 Tomcat 会在刷新期间创建，在刷新收尾时开始接入请求。Boot 随后发布 Started，执行 Runner，成功返回后才发布 Ready 和接受流量的状态。把必需的预热放到 Runner 时，入口还要依据就绪状态分流。只探测端口，可能提前把请求送进来。</p></blockquote>
+
+<h2 id="source">源码定位 · 从 main 进入 SpringApplication.run</h2>
+<p>回答时先限定本例为 Spring Boot 3.4.13、普通 JVM 启动、单个上下文、默认同步事件广播。调试 <a href="https://github.com/spring-projects/spring-boot/blob/v3.4.13/spring-boot-project/spring-boot/src/main/java/org/springframework/boot/SpringApplication.java">SpringApplication</a> 时，别停留在静态入口。找到接受字符串参数的实例方法 <code>run</code>，观察它怎样逐步拿到 environment 和 context。</p>
+<table>
+<thead><tr><th>阶段</th><th>得到什么</th><th>这时还缺什么</th></tr></thead>
+<tbody>
+<tr><td>构造 SpringApplication</td><td>记录主配置源，推断应用类型，准备初始化器与监听器</td><td>尚无完成刷新的业务容器</td></tr>
+<tr><td>prepareEnvironment</td><td>加工命令行参数和属性源，通过环境准备事件等机制加载配置数据，并绑定 spring.main 设置</td><td>尚未实例化业务服务</td></tr>
+<tr><td>createApplicationContext</td><td>按应用类型选择上下文实现</td><td>有容器对象，未完成业务定义解析</td></tr>
+<tr><td>prepareContext</td><td>关联环境、执行初始化器、载入主配置源，随后发布 ApplicationPreparedEvent</td><td>扫描和延迟导入的主要工作仍在后面</td></tr>
+<tr><td>refreshContext</td><td>进入 Spring 容器刷新，处理配置、建立后置处理器链、初始化单例、启动生命周期组件</td><td>尚未执行 Boot 的 Runner</td></tr>
+<tr><td>started → callRunners → ready</td><td>发出启动信号，执行有序任务，成功后通知就绪</td><td>任务自行提交到后台的工作可能仍未完成</td></tr>
+</tbody>
+</table>
+<p><strong>为什么引入 WebFlux 客户端，没有让原来的 MVC 订单服务变成响应式服务？</strong> 读 <a href="https://github.com/spring-projects/spring-boot/blob/v3.4.13/spring-boot-project/spring-boot/src/main/java/org/springframework/boot/WebApplicationType.java">WebApplicationType.deduceFromClasspath</a>。检测到 WebFlux 的 DispatcherHandler，且缺少 MVC 的 DispatcherServlet 和 Jersey 的 ServletContainer 时，先推断为 REACTIVE。否则继续看 Servlet 指示类是否齐全，齐全时推断为 SERVLET，缺少时为 NONE。显式指定类型可以改变推断结果，所需的依赖仍得准备齐全。</p>
+
+<h2 id="environment">配置值不对，为什么改 @PropertySource 也来不及？</h2>
+<p>假设包内配置把 <code>orders.region</code> 写成 east，进程环境变量 <code>ORDERS_REGION</code> 设置为 west，命令行又带了 <code>--orders.region=north</code>。没有其他覆盖项且命令行属性启用时，最终值为 north。删掉这个命令行参数后就轮到 west。排查时给出“生效值来自哪里”，比背诵一整张优先级表有用。</p>
+<p>配置文件的加载还要看 profile、外部位置以及导入关系。首先核对启动使用的 profile 和最终属性来源，避免在日志里输出密码等原值。<a href="https://docs.spring.io/spring-boot/3.4/reference/features/external-config.html">Boot 外部化配置文档</a>特别提醒，配置类上的 <code>@PropertySource</code> 要到刷新期间才被处理。如果日志系统或 <code>spring.main.*</code> 的某项决策已经做过，再提供属性无法追回那个时刻。</p>
+
+<h2 id="refresh">把 refresh 的十二步串成四个问题</h2>
+<p>打开 Framework 6.2.15 的 <a href="https://github.com/spring-projects/spring-framework/blob/v6.2.15/spring-context/src/main/java/org/springframework/context/support/AbstractApplicationContext.java">AbstractApplicationContext.refresh</a>。先用下面的分组记住阶段之间的数据依赖，再挑感兴趣的方法细看。</p>
+<ol>
+<li><strong>谁准备工厂？</strong> <code>prepareRefresh</code> 准备上下文状态和环境，<code>obtainFreshBeanFactory</code> 获取内部工厂，<code>prepareBeanFactory</code> 设置类加载器、上下文相关回调等基础能力。具体上下文还可以通过 <code>postProcessBeanFactory</code> 做定制。</li>
+<li><strong>谁把一份主配置展开成很多定义？</strong> <code>invokeBeanFactoryPostProcessors</code> 让注册表和工厂后置处理器工作。配置解析、组件扫描以及<a href="./spring-10-autoconfiguration.html#source">自动配置的延迟导入</a>发生在这里。随后 <code>registerBeanPostProcessors</code> 注册干预实例创建的处理器，供后面的普通 Bean 使用。</li>
+<li><strong>容器自己的服务何时就位？</strong> <code>initMessageSource</code> 和 <code>initApplicationEventMulticaster</code> 准备消息源与事件广播器。子类在 <code>onRefresh</code> 做特定工作，例如创建内嵌 Web 服务器。接着 <code>registerListeners</code> 注册监听器并处理暂存的早期事件。</li>
+<li><strong>什么时候创建业务对象？</strong> <code>finishBeanFactoryInitialization</code> 创建剩余的非懒加载单例。前面准备基础设施所需的依赖可能早已被创建。<code>finishRefresh</code> 驱动生命周期处理器并发布 ContextRefreshedEvent。单个订单服务内部的构造、注入、初始化顺序可回看<a href="./spring-03-lifecycle.html#callbacks">第 03 篇</a>。</li>
+</ol>
+<p>如果创建普通单例时失败，刷新流程会尝试销毁已经创建的单例并取消本次刷新。排查异常先找到最内层业务原因，再沿依赖链反推哪个入口触发创建。构造器里已经成功调用的远程扣款，不会因为容器清理就自动撤销。</p>
+
+<h2 id="tomcat">Tomcat 创建、监听和业务就绪分别在哪一步？</h2>
+<a href="./images/ready.svg" target="_blank" rel="noopener"><img src="./images/ready.svg" alt="内嵌 Tomcat 在刷新中创建，刷新末期恢复连接器。Started 后执行预热，成功才进入 Ready 和接受流量状态。Runner 抛错会进入启动失败路径。"></a>
+<p>先看 <a href="https://github.com/spring-projects/spring-boot/blob/v3.4.13/spring-boot-project/spring-boot/src/main/java/org/springframework/boot/web/servlet/context/ServletWebServerApplicationContext.java">ServletWebServerApplicationContext.onRefresh</a>。在独立运行、尚无外部 ServletContext 的路径上，它找到 ServletWebServerFactory 并创建 WebServer，同步登记服务器启停和优雅停机相关的生命周期对象。</p>
+<p>再看 <a href="https://github.com/spring-projects/spring-boot/blob/v3.4.13/spring-boot-project/spring-boot/src/main/java/org/springframework/boot/web/embedded/tomcat/TomcatWebServer.java">TomcatWebServer.initialize 与 start</a>。初始化时确实能读到 <code>tomcat.start()</code>，但连接器被临时移除，避免初始化期间过早绑定。刷新末期，生命周期处理器触发 <a href="https://github.com/spring-projects/spring-boot/blob/v3.4.13/spring-boot-project/spring-boot/src/main/java/org/springframework/boot/web/servlet/context/WebServerStartStopLifecycle.java">WebServerStartStopLifecycle.start</a>，WebServer 恢复连接器并检查启动结果，随后发布 ServletWebServerInitializedEvent。这解释了为什么只搜索 start 字样会得出两个答案。</p>
+<p>沿 <a href="https://github.com/spring-projects/spring-boot/blob/v3.4.13/spring-boot-project/spring-boot/src/main/java/org/springframework/boot/context/event/EventPublishingRunListener.java">EventPublishingRunListener</a> 再向后看。Started 后通知存活状态 CORRECT。Runner 成功返回后，先广播 Ready，随后才广播 ACCEPTING_TRAFFIC。通过就绪探针驱动流量分配的前提是上游实际使用了它；直接访问端口仍可能绕开这层保护。</p>
+
+<h2 id="experiment">实验 · 同一个 Runner，创建和执行隔了几步？</h2>
+<p>先完成<a href="./spring-00-guide.html#lab">实验准备</a>，下载 <a href="./files/StartupTrace.java" download="StartupTrace.java">StartupTrace.java</a> 放在 lib 旁。实验显式使用 <code>WebApplicationType.NONE</code>，只验证 Boot 的事件和回调顺序。图中的 Tomcat 阶段来自上面的 Servlet 源码，实验不会占用端口。</p>
+<pre><code>java -cp "lib/*" StartupTrace.java</code></pre>
+<pre><code>environment -> prepared -> bean -> refreshed -> started -> warmup=orders -> ready -> accepting -> return</code></pre>
+<p>程序在调用 run 之前就挂上监听器，保留九个关键标记。<code>bean</code> 表示容器调用了 Runner 的工厂方法，<code>warmup=orders</code> 才代表回调从 ApplicationArguments 取到了业务参数。两个标记中间隔着 Framework 的刷新完成事件和 Boot 的 Started 事件。最后一个 return 由调用方自己记录，用来确认 run 返回的时点。</p>
+<p><strong>反例练习。</strong>第二次只加一个 <code>--fail</code>，让预热回调抛出 IllegalStateException。先预测 Ready 会不会出现，再找标准错误里的这行轨迹。</p>
+<pre><code>java -cp "lib/*" StartupTrace.java --fail</code></pre>
+<pre><code>environment -> prepared -> bean -> refreshed -> started -> failed=IllegalStateException</code></pre>
+<p>这一轮预期以非零状态退出。异常沿 callRunners 回到启动失败处理，监听器在 ApplicationFailedEvent 处记录最后一步，正常的 Ready 和 return 都到不了。若改成只提交后台任务，回调立即返回，Ready 却可能早于后台任务完成。二者需要的恢复手段完全不同。</p>
+
+<h2 id="slow">启动用了 40 秒，应该先优化哪里？</h2>
+<p>给出一组假设观测。以进程开始为零点，环境准备结束在第 1 秒，刷新结束在第 6 秒，Started 在第 6.1 秒，Ready 在第 40 秒。面试官建议先缩小扫描范围，你可以怎样验证收益？</p>
+<table>
+<thead><tr><th>时间区间</th><th>优先核对的证据</th><th>可以检验的调整</th></tr></thead>
+<tbody>
+<tr><td>环境准备前后</td><td>配置导入、远端请求次数、解析耗时</td><td>固定同一份配置做对照，给外部依赖设置有限超时</td></tr>
+<tr><td>Prepared 到 Started</td><td>配置处理、单例创建、迁移脚本和服务器初始化的分段时间</td><td>用 BufferingApplicationStartup 记录步骤，定位耗时 Bean 后再试延迟加载</td></tr>
+<tr><td>Started 到 Ready</td><td>同步事件监听器、Runner 的顺序、外部请求与重试预算</td><td>逐段计时，把非关键预热移出阻塞路径，保留关键规则的就绪门槛</td></tr>
+<tr><td>Ready 到首次成功请求</td><td>就绪状态更新、路由传播、懒加载和第一次连接建立</td><td>分别观测入口和应用内耗时，检查优化是否把成本推给了第一位用户</td></tr>
+</tbody>
+</table>
+<p>本例约 34 秒花在 Started 与 Ready 之间。即使把前六秒全部省掉，也解释不了这段等待。若定位到规则中心调用，要核对单次超时乘以尝试次数、退避间隔和总启动预算。发布后同时比较就绪时间和首单延迟，防止把问题从启动转移到线上。</p>
+
+<h2 id="shutdown">停机时，谁负责最后一笔订单？</h2>
+<p>在 Boot 3.4 的常见内嵌服务器配置中，<a href="https://docs.spring.io/spring-boot/3.4/reference/web/graceful-shutdown.html">优雅停机</a>默认启用。收到正常终止信号后，上下文进入关闭流程，Servlet 应用先发布拒绝流量状态，随后生命周期组件协调 Web 服务器停止接收新请求并等待在途请求。<code>spring.lifecycle.timeout-per-shutdown-phase</code> 控制单个停机阶段的等待预算。平台给进程的总宽限时间还要预留路由摘除、其他阶段及资源关闭时间。</p>
+<p>请求完成也不能证明另一个执行器里的任务已经落库。假设最后一单在响应前只把通知放到进程内队列，进程被强制结束就可能丢失通知。重要任务应保留可恢复的持久记录，配合幂等消费。下一篇会用<a href="./spring-12-scenarios.html#outbox">订单与待发消息</a>演练故障窗口。</p>
+
+<h2 id="quiz">递进追问 · 每次只移动一个时间点</h2>
+<details><summary>追问 1 · 为什么普通监听器 Bean 没听到环境准备事件？</summary><p>这个事件发布时业务上下文还未创建。把需要监听早期事件的监听器在 run 前交给 SpringApplication。若存在父子上下文，还要核对事件来源，防止同一动作执行两次。</p></details>
+<details><summary>追问 2 · 自动配置是在 run 之前完成的吗？</summary><p>典型注解应用在刷新期间由配置类后置处理器解析导入。构造 SpringApplication 时能知道部分环境和监听器信息，尚不能据此认定某个默认客户端一定存在。</p></details>
+<details><summary>追问 3 · ApplicationRunner 一定排在 CommandLineRunner 前面吗？</summary><p>前者获得解析后的 ApplicationArguments，后者获得原始参数数组。Boot 会对 Runner 集合统一排序。跨任务的顺序要用 Ordered 或 @Order 明确表达，不能靠接口名猜先后。</p></details>
+<details><summary>追问 4 · 已经打印 Started，为什么还能启动失败？</summary><p>日志产生时 Runner 还没跑完。若同步预热失败，后续仍可能收到 ApplicationFailedEvent 并关闭容器。先核对最后一个成功事件，再查最早失败的业务回调。</p></details>
+<details><summary>追问 5 · 在 Ready 监听器中做 30 秒同步预热，流量会怎样？</summary><p>默认同步广播下，后续 ACCEPTING_TRAFFIC 事件要等监听器返回。但端口可能已经可达，绕过就绪检查的请求仍能进来。应明确预热的失败策略并让路由层遵守就绪状态。可对照<a href="https://docs.spring.io/spring-boot/3.4/reference/features/spring-application.html">启动事件顺序</a>。</p></details>
+<details><summary>追问 6 · 为什么普通 Jar 直接换个 Main-Class 仍可能加载不到依赖？</summary><p>Boot 的<a href="https://docs.spring.io/spring-boot/3.4/specification/executable-jar/launching.html">可执行 Jar 启动器</a>识别 BOOT-INF/classes 和 BOOT-INF/lib 中的应用类及嵌套依赖，随后调用 Start-Class 指定的业务入口。绕开启动器时，普通类路径未必能识别这种布局。继续自测<a href="./study-153-spring.html#q-892">嵌套 Jar 加载</a>和<a href="./study-154-spring.html#q-895">Tomcat 启动时点</a>。</p></details>
+<hr>
+<p><a href="./spring-10-autoconfiguration.html">← 10 自动配置</a> · <a href="./spring-00-guide.html">复习地图</a> · <a href="./spring-12-scenarios.html">12 综合场景 →</a></p>

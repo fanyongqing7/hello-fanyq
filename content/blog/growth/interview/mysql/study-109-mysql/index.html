@@ -1,0 +1,41 @@
+<!--
+title: 一条 SQL 在 MySQL 中的执行过程
+date: 2026-12-22
+summary: MySQL 的 Server 层有哪些组件？各自负责什么？
+tags: [数据库, MySQL]
+topic: mysql
+-->
+
+<h2 id="q-694">MySQL 的 Server 层有哪些组件？各自负责什么？</h2>
+
+<p><strong>解答：</strong>Server 层负责连接认证、权限、解析与准备、计划优化、执行协调和 binlog 等工作。存储引擎负责记录访问及各自支持的并发与恢复机制，例如 InnoDB 的聚簇索引、MVCC、锁、undo 和 redo。MySQL 8.0 已移除旧版 Query Cache。参见<a href="./mysql-02-execution.html#engine">组件分工</a>。</p>
+
+<p><strong>追问：</strong>为什么权限校验在连接器和执行器各出现一次？</p>
+
+<p><strong>追问解答：</strong>连接阶段核验身份、建立会话并取得权限上下文；语句执行阶段还需按具体库、表、列和操作校验授权，防止已认证用户执行未获准 SQL。权限缓存与元数据变化可能导致会话与实时授权视图不一致，需按 MySQL 版本理解何时生效。认证和授权是两层问题。</p>
+
+<h2 id="q-695">连接器的权限缓存有什么&quot;坑&quot;？</h2>
+
+<p><strong>解答：</strong>已建立连接对权限变化的反应取决于具体授权层级。MySQL 8.4 中，表和列权限的变化在下次请求生效，库级权限变更在下次选择该库时生效，静态全局权限和密码变化对随后建立的连接生效，动态全局权限变化立即生效。还要检查角色及实际生效的授权。详见<a href="https://dev.mysql.com/doc/refman/8.4/en/privilege-changes.html">权限变更生效时机</a>。</p>
+
+<p><strong>追问：</strong><code>FLUSH PRIVILEGES</code> 能解决连接级权限缓存问题吗？</p>
+
+<p><strong>追问解答：</strong>它主要让服务器重新加载直接修改授权表后的权限数据；用标准 GRANT/REVOKE 通常自动更新，不应把它当作让所有现有连接立即刷新权限的万能命令。某些全局/数据库级权限可能仅对新连接生效，需查具体权限类型并重建连接验证。</p>
+
+<h2 id="q-696">一条查询 SQL 在 MySQL 内部的完整流程是什么？</h2>
+
+<p><strong>解答：</strong>以 MySQL 8.4 为例，物理连接建立时认证，语句在会话中解析、解析对象名并检查操作权限。优化器评估访问路径和关联顺序，执行器按计划调用引擎，再把结果返回客户端。权限检查分布在相应步骤中。旧版 Query Cache 已在 8.0 移除，InnoDB 仍可复用 Buffer Pool 中的页。见<a href="./mysql-02-execution.html#path">查单示例</a>。</p>
+
+<p><strong>追问：</strong>8.0 移除查询缓存后，这条链路少了哪一步、影响多大？</p>
+
+<p><strong>追问解答：</strong>MySQL 8.0 不再检查旧的 SQL 文本级 Query Cache，解析后由优化器和存储引擎执行；减少该全局缓存的锁竞争与写入失效开销。影响取决于旧系统命中率和负载，不能说每条 SQL 必然大幅加速；业务重复读可用应用/Redis 缓存并自行管理失效。</p>
+
+<h2 id="q-697">一条更新语句的执行流程是什么？为什么更新不走查询缓存？</h2>
+
+<p><strong>解答：</strong>常规 InnoDB 更新沿执行计划定位并锁定记录，检查当前版本是否满足条件，写撤销信息，修改缓存页和相关索引并记录 redo。开启 binlog 时，在事务提交阶段协调引擎 prepare、记录 binlog 和引擎 commit。显式事务中 UPDATE 执行完成与提交成功是两件事。MySQL 8.4 没有旧版查询结果缓存。见<a href="./mysql-08-logs.html#recovery">断电时的恢复判断</a>。</p>
+
+<p><strong>追问：</strong>如果把 binlog 关闭，更新流程会少哪些步骤、有什么风险？</p>
+
+<p><strong>追问解答：</strong>提交路径少写 binlog 及与 redo 协调的持久化步骤，可能降低 IO；但失去基于 binlog 的复制、CDC 和时间点恢复能力，主从/备份方案会受损。redo 仍负责 InnoDB 崩溃恢复，不能把两种日志互换。生产修改前核对恢复目标和下游订阅。</p>
+
+<p><a href="./study-000-overview.html">专题目录</a> · <a href="./study-240-references.html">资料来源与版权说明</a></p>

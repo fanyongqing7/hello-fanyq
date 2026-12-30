@@ -73,8 +73,9 @@ date: 2026-10-23
     assert.doesNotMatch(read("index.html"), /第一篇|第二篇|first\.html|second\.html/);
     const category = read("blog/category-java.html");
     const archive = read("blog/index.html");
-    // 一级分类详情页汇总公开文章，切换二级分类时列表必须严格按源目录隔离。
-    assert.match(category, /<p>2 篇文章<\/p>/);
+    // 文章数量跟随正文分区，头图不再重复统计。切换专题时列表仍按源目录隔离。
+    assert.match(category, /class="category-count">2<\/span>/);
+    assert.doesNotMatch(category.match(/<header\b[\s\S]*?<\/header>/)[0], /2 篇文章/);
     assert.match(read("blog/category-java-basics.html"), /href="\.\/first\.html"/);
     assert.doesNotMatch(read("blog/category-java-basics.html"), /href="\.\/second\.html"/);
     assert.match(read("blog/category-jvm.html"), /href="\.\/second\.html"/);
@@ -112,7 +113,7 @@ date: 2026-10-23
     assert.doesNotMatch(read("blog/category-java.html"), /second\.html/);
     assert.match(read("blog/category-jvm.html"), /这个分类还没有文章/);
     // 删除专题后仍应更新一级分类页的统计，首页分类区无需显示该数字。
-    assert.match(read("blog/category-java.html"), /<p>1 篇文章<\/p>/);
+    assert.match(read("blog/category-java.html"), /class="category-count">1<\/span>/);
 
     // 记录重建成功后的页面，下面的失败用例必须保留同一版本的首页、文章及附件。
     const previous = read("blog/first.html");

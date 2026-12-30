@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="524" viewBox="0 0 720 524" role="img" aria-labelledby="title desc">
+  <title id="title">支付事件 E-77 的两条订阅路径</title>
+  <desc id="desc">支付服务在一个本地事务中写入支付流水 P-42 和待发事件 E-77。后台向消息中间件发布，积分和通知独立消费。检查投递是否完整时分别核对积分流水和通知记录。</desc>
+  <rect width="720" height="524" rx="22" fill="#faf7f0"/>
+  <g font-family="'PingFang SC','Microsoft YaHei',sans-serif" fill="#19334b">
+    <text x="32" y="44" font-size="26" font-weight="700">一笔支付，两份独立的工作</text>
+    <text x="688" y="43" text-anchor="end" font-size="19">订单 O-42</text>
+    <!-- 业务与待发记录共享外框。返回用户的依据是支付事务提交，不依赖下游回执。 -->
+    <rect x="30" y="68" width="660" height="117" rx="14" fill="#1b3954"/>
+    <g fill="#fff" text-anchor="middle">
+      <text x="360" y="102" font-size="21" font-weight="600">支付库 · 同一事务提交</text>
+      <path d="M60 118H660M360 129V169" stroke="#7f9cb0"/>
+      <text x="194" y="156" font-size="22">支付 P-42 已成功</text>
+      <text x="526" y="156" font-size="22">事件 E-77 待发布</text>
+    </g>
+    <!-- 分开画出同步响应和后台投递，避免暗示需要等待两个订阅处理完毕才能返回。 -->
+    <path d="M194 185V241M526 185V241" fill="none" stroke="#395976" stroke-width="3"/>
+    <path d="M187 239h14l-7 11zM519 239h14l-7 11z" fill="#395976"/>
+    <g font-size="18" fill="#445d72">
+      <text x="205" y="221">响应</text>
+      <text x="538" y="221">后台发布</text>
+    </g>
+    <rect x="30" y="250" width="298" height="66" rx="12" fill="#e4eaf0"/>
+    <rect x="376" y="250" width="314" height="66" rx="12" fill="#087568"/>
+    <g text-anchor="middle" font-size="22" font-weight="600">
+      <text x="179" y="291">收银台显示已支付</text>
+      <text x="533" y="290" fill="#fff">MQ · PaymentSucceeded</text>
+    </g>
+    <!-- 分叉表示两份业务订阅，两个结果需要分别验证，互相不能替代。 -->
+    <path d="M533 316V374M533 344H179V374" fill="none" stroke="#087568" stroke-width="3"/>
+    <path d="M172 372h14l-7 11zM526 372h14l-7 11z" fill="#087568"/>
+    <g fill="#d8eee8" stroke="#a9d7cb">
+      <rect x="30" y="383" width="298" height="109" rx="12"/>
+      <rect x="376" y="383" width="314" height="109" rx="12"/>
+    </g>
+    <g text-anchor="middle">
+      <g font-size="23" font-weight="700" fill="#075e54">
+        <text x="179" y="425">积分服务</text>
+        <text x="533" y="425">通知服务</text>
+      </g>
+      <g font-size="20">
+        <text x="179" y="464">查奖励流水 · 增加 100 分</text>
+        <text x="533" y="464">查通知记录 · 核对发送结果</text>
+      </g>
+    </g>
+  </g>
+</svg>

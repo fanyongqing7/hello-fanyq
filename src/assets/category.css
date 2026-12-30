@@ -1,0 +1,126 @@
+/* 分类页单独加载。雪山头图承载一级名称，专题名和各列表的数量留在阅读区。 */
+:root{--category-pad:clamp(26px,3vw,48px);--label:#3e5069;--ink:#243752;--muted:#62748b;--line:#e1e8f0;--accent:#2465a2;--soft:#edf5fe}
+:root[data-theme="dark"]{--label:#c0d1e8}
+body{min-height:100svh;display:flex;flex-direction:column;letter-spacing:.008em}
+.page-ribbons{opacity:.34}
+.cover-inner{min-height:clamp(202px,28svh,295px);padding:0 24px 12px;background-image:url("starlake.webp");background-position:50% 83%}
+.cover-inner::before{background:linear-gradient(#06133317,#06133347 55%,#0613330a)}
+.cover-text>a{display:inline-flex;align-items:center;gap:8px;margin-bottom:12px;font-size:15px;line-height:1.5;letter-spacing:.04em}
+.cover-text h1{position:relative;width:fit-content;margin:auto;font-size:clamp(32px,2.9vw,46px);line-height:1.35;letter-spacing:.035em}
+.cover-text h1::after{content:"";position:absolute;top:calc(100% + 7px);left:50%;transform:translateX(-50%) rotate(-1deg);width:min(75%,130px);height:6px;border-top:4px solid #ffda88;border-radius:70% 65% 0 0}
+/* 目录占用阅读区左沿，顶部控件留在封面上，避免窄桌面下固定菜单挡住左栏。 */
+.cover .menu-button,.cover .theme-switch{position:absolute}
+#main,.site-footer{width:min(1160px,calc(100% - 84px));max-width:none}
+#main{flex:1;display:grid;grid-template-columns:224px minmax(0,1fr);align-items:start;gap:var(--category-pad);padding:0 var(--category-pad) 0 28px;box-shadow:none}
+.site-footer{min-height:74px;padding:18px var(--category-pad);justify-content:flex-start}
+.site-footer span{margin-right:auto;display:flex;align-items:center;gap:9px}
+.site-footer span::before{content:"";width:22px;height:22px;background:url("favicon.svg") center/contain no-repeat}
+.site-footer .back-top,.past-cover .site-footer .back-top{position:static;width:34px;height:34px;box-shadow:none;border:1px solid var(--line);background:var(--bg)}
+
+/* 左栏随阅读停靠。专题较多时仅在目录内部滚动；禁用脚本仍可直接打开每个分类。 */
+.category-rail{display:flex;flex-direction:column;position:sticky;top:0;min-width:0;max-height:100svh;padding:35px 24px 32px 0;gap:21px}
+.category-rail::after{content:"";position:absolute;right:0;top:32px;bottom:24px;width:1px;background:var(--line)}
+.category-emblem{display:flex;align-items:center;gap:12px;padding:0 0 20px 8px;border-bottom:1px solid var(--line);font:800 19px/1.5 "Songti SC",serif;letter-spacing:.06em}
+.category-emblem::before{content:"";width:62px;aspect-ratio:1;background:url("categories.webp") var(--art,100% 100%)/300% 300% no-repeat;transition:transform .2s}
+.category-emblem:hover::before{transform:translateY(-3px) rotate(-4deg)}
+.category-switch{display:flex;flex-direction:column;gap:6px;padding:3px;position:relative;overflow:auto;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+.category-switch a{display:flex;align-items:center;justify-content:space-between;gap:6px;flex:none;position:relative;min-height:46px;padding:6px 13px 6px 17px;font-weight:500;line-height:1.4;border-radius:8px;color:var(--label)}
+.category-switch a:hover,.category-switch [aria-current],.category-rail button:hover{background:var(--soft);color:var(--accent)}
+.category-switch [aria-current]{font-weight:650}
+.category-switch [aria-current]::before{content:"";position:absolute;left:0;width:3px;height:45%;background:currentColor;border-radius:0 4px 4px 0}
+.category-switch [aria-current]::after,.category-rail button::before{content:"";width:7px;height:7px;border:solid currentColor;border-width:1.5px 1.5px 0 0;transform:rotate(45deg)}
+.category-switch a:focus-visible{outline-offset:-2px}
+
+/* 分类搜索仅处理当前两组列表。无脚本和空专题不展示输入框。 */
+.category-content{min-width:0}
+.category-toolbar,.category-search,.category-content h3,.related-interviews h3 a{display:flex;align-items:center}
+.category-toolbar{position:relative;justify-content:space-between;gap:14px;margin:34px 0 13px}
+.category-toolbar h2{margin:0;font-size:clamp(25px,2.15vw,35px);line-height:1.5;letter-spacing:.02em}
+.category-search{flex:none;gap:8px;width:192px;padding:7px 11px;cursor:text;color:var(--muted);font-size:14px;border:1px solid var(--line);border-radius:9px}
+.category-search input{width:100%;min-width:0;background:transparent;outline:none;border:0;padding:0;line-height:1.55}
+.category-search svg{width:18px;height:18px}
+.category-search input::placeholder{color:var(--muted);opacity:.9}
+.category-search:focus-within{border-color:var(--accent);box-shadow:0 0 0 2px var(--soft)}
+
+/* 普通文章保留摘要与阅读入口。面试列表单独统计，检索结果为空时收起对应分区和页内跳转。 */
+.category-content h3,.related-interviews h3 a{margin:0;gap:8px;font-size:16px;font-weight:600;line-height:1.4;letter-spacing:.02em}
+.category-content h3{min-height:52px;border-bottom:1px solid var(--line)}
+.category-content h3 svg{width:19px;height:19px;color:var(--accent)}
+.category-count{min-width:23px;padding:2px 7px;border-radius:7px;background:var(--soft);color:var(--muted);font-size:13px;text-align:center;line-height:1.55;font-variant-numeric:tabular-nums}
+.skip-interviews{margin-left:auto;padding:8px 0;color:var(--accent);font-size:13px;font-weight:500}
+.category-content:has(.related-interviews[hidden]) .skip-interviews,.topic-links:not(:has(a:not([hidden]))){display:none}
+.post-row{padding:21px 0 27px;border:none}
+.post-row::after{display:none}
+.post-row+.post-row{border-top:1px solid var(--line)}
+.post-title{font-size:clamp(19px,1.65vw,23px);letter-spacing:.005em}
+.post-summary{margin:13px 0 6px;color:var(--label);line-height:1.95}
+.read-more{margin-top:5px;padding:0;border:none;color:var(--accent);font-weight:550;line-height:2}
+.category-nav{border-top:1px solid var(--line)}
+.category-nav a{padding:20px 0}
+
+/* 技术页的精简题目与面试总页的各个方向共用整行直链。方向锚点继续支持原有书签。 */
+html:has(.interview-topic){scroll-behavior:auto}
+.related-interviews,.interview-topic,.topic-links{scroll-margin-top:14px}
+.related-interviews h3 a::after{content:"↗";font-size:13px;color:var(--muted)}
+.interview-list{list-style:none;margin:0;padding:0}
+.interview-list li+li{border-top:1px solid var(--line)}
+.interview-list .post-title{margin:0}
+.interview-link{display:flex;align-items:center;gap:20px;min-height:53px;padding:13px 0;font-size:15px;font-weight:500;line-height:1.6}
+.interview-link span{margin-right:auto}
+.interview-link time{color:var(--muted);white-space:nowrap;font-size:12px;font-variant-numeric:tabular-nums}
+.interview-link::after{content:"↗";color:var(--muted);transition:transform .2s}
+.interview-link:hover::after{color:var(--accent);transform:translate(2px,-2px)}
+.topic-links{display:flex;flex-wrap:wrap;gap:8px;padding:10px 0 18px}
+.topic-links a{display:flex;align-items:center;gap:6px;background:var(--soft);color:var(--accent);border-radius:6px;padding:5px 10px;font-size:14px}
+.topic-links a span{color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap;font-size:12px}
+.topic-links a:hover{text-decoration:underline;text-underline-offset:4px}
+.interview-topic .category-heading{margin:0;min-height:52px;border-bottom:1px solid var(--line)}
+.interview-topic h3{font-size:18px;border:0}
+.interview-topic .all-posts{white-space:nowrap}
+
+/* 平板将目录移至标题上方。长目录保留原生横滑，只有实际溢出时才通过脚本显示方向按钮。 */
+@media(max-width:960px){
+  :root{--category-pad:26px}
+  #main,.site-footer{width:100%}
+  #main{display:block;padding:0 var(--category-pad)}
+  .cover-inner{min-height:clamp(235px,32svh,324px);background-position:38% 74%}
+  .category-rail{position:relative;flex-direction:row;align-items:center;max-height:none;min-height:86px;padding:0;gap:6px;border-bottom:1px solid var(--line)}
+  .category-emblem{font-size:0;padding:0;border:0;gap:0}
+  .category-rail::after,.category-switch [aria-current]::after,.category-switch [aria-current]::before{display:none}
+  .category-switch{flex:1;flex-direction:row;gap:4px;scrollbar-width:none;overscroll-behavior-inline:contain;scroll-behavior:smooth}
+  .category-switch a{justify-content:center;font-size:15px;white-space:nowrap;padding:0 12px}
+  .category-rail button{display:grid;place-items:center;width:28px;height:38px;flex:none;border-radius:7px;color:var(--accent)}
+  .category-rail button:first-of-type::before{transform:rotate(-135deg)}
+  .category-rail button:disabled{opacity:.35;cursor:default}
+  .category-toolbar{margin:24px 0 12px}
+}
+/* 常规手机用两行短标签，不为较少的专题引入额外操作。超过六个入口时维持横向滚动。 */
+@media(max-width:640px){
+  :root{--category-pad:20px}
+  .cover-inner{min-height:clamp(218px,30svh,264px);padding-bottom:0;background-position:22% 73%}
+  .cover-inner .cover-text{position:relative;left:7%}
+  .cover-inner .cover-text h1{font-size:clamp(24px,6.9vw,32px)}
+  .cover-text h1::after{top:calc(100% + 2px);width:76px}
+  .cover-text>a{font-size:13px;margin-bottom:9px}
+  .category-rail{min-height:64px;gap:2px;margin:0 -4px;padding:10px 0}
+  .category-emblem,.interview-link time{display:none}
+  .category-switch{padding:0}
+  .category-switch a{font-size:14px;min-height:38px;padding:0 10px}
+  .category-switch:not(:has(a:nth-child(7))){display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+  .category-switch:not(:has(a:nth-child(7))) a{white-space:normal;text-wrap:balance;padding:2px 1px}
+  .category-toolbar{margin:16px 0 5px}
+  .category-toolbar h2{font-size:23px}
+  /* 搜索按钮本身就是输入框，聚焦或已有关键词时展开，避免用户看不到当前过滤条件。 */
+  .category-search{width:38px;min-height:38px;justify-content:center;position:relative;border:none;padding:0}
+  .category-search input{position:absolute;inset:0;padding-inline:34px 10px;opacity:0;font-size:16px}
+  .category-search:focus-within,.category-search:has(input:not(:placeholder-shown)){position:absolute;right:0;width:100%;background:var(--bg);border:1px solid var(--line);padding-left:10px;justify-content:flex-start}
+  .category-search:focus-within input,.category-search input:not(:placeholder-shown){opacity:1}
+  .post-row{padding:21px 0}
+  .post-title{font-size:19px}
+  .post-meta{font-size:12px}
+  .post-summary{margin:12px 0 5px;line-height:1.86}
+  .interview-link{gap:10px}
+  .site-footer{font-size:12px;gap:11px;min-height:65px;padding-block:14px}
+  .site-footer span::before{width:18px;height:18px}
+  .site-footer .back-top,.past-cover .site-footer .back-top{width:28px;height:28px}
+}

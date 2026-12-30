@@ -1,0 +1,49 @@
+<!--
+title: 执行计划 EXPLAIN 分析
+date: 2026-12-22
+summary: 什么是执行计划？EXPLAIN 会真正执行 SQL 吗？
+tags: [数据库, MySQL]
+topic: mysql
+-->
+
+<h2 id="q-698">什么是执行计划？EXPLAIN 会真正执行 SQL 吗？</h2>
+
+<p><strong>解答：</strong>执行计划是指一条 SQL 经过 MySQL <strong>查询优化器</strong>优化后的具体执行方式，通过它可以了解表的查询顺序、操作类型、可能命中的索引、计划采用的索引、预计检查的行数等，主要用于 SQL 性能分析与优化。普通 <code>EXPLAIN</code> 用于查看优化器选出的估计计划，通常无需完整执行目标语句，适用于 SELECT、DELETE、INSERT、REPLACE、UPDATE（分析 SELECT 最多）。MySQL 8.0.18 引入了 <code>EXPLAIN ANALYZE</code>，它会<strong>真正执行</strong>查询并输出每一步的实际耗时与行数，比标准 EXPLAIN 的估算值更可靠，适合在测试环境深挖慢查询；<code>EXPLAIN FORMAT=JSON</code> 则输出优化器成本模型数据（如 <code>query_cost</code>），在多表 JOIN/子查询调优时更有用。</p>
+
+<p><strong>追问：</strong>为什么 EXPLAIN 的估算行数有时和真实行数差很多？</p>
+
+<p><strong>追问解答：</strong>优化器依赖采样统计、直方图和独立性假设；数据倾斜、列相关、统计过期或参数值差异会导致 rows 估错，进而选错 JOIN 顺序/索引。用 EXPLAIN ANALYZE 比较估计与实际，更新统计、建直方图或调整索引，并用真实业务参数复测。</p>
+
+<h2 id="q-699">EXPLAIN 的 id 和 select_type 怎么读？</h2>
+
+<p><strong>解答：</strong><code>id</code> 标识查询块，同一个查询块中的表通常有相同的 id。优化器可能合并、物化或改写子查询，<strong>不能按 id 大小推断执行先后</strong>。结合树形计划里的父子关系和实际循环次数判断。<code>select_type</code> 表示查询类型，用于区分普通查询、联合查询、子查询：<code>SIMPLE</code> 是不含 UNION 或子查询的简单查询；<code>PRIMARY</code> 是包含子查询或其他部分时被标记的外层 SELECT；<code>SUBQUERY</code> 是子查询中的第一个 SELECT。<code>table</code> 列除了真实表名，还可能出现 <code>&lt;unionM,N&gt;</code>（引用 id 为 M、N 的 UNION 结果）、<code>&lt;derivedN&gt;</code>（引用 id 为 N 的派生表，可能来自 FROM 子查询）、<code>&lt;subqueryN&gt;</code>（物化子查询结果）。</p>
+
+<p><strong>追问：</strong>出现 <code>&lt;derived2&gt;</code> 通常意味着什么性能问题？</p>
+
+<p><strong>追问解答：</strong>表示执行计划涉及派生表/子查询，可能被物化成临时结果，若结果大、无法下推过滤或缺少合适索引，会有内存/磁盘和重复扫描成本。但 MySQL 可做派生表合并、条件下推与临时索引，出现标签不等于必慢。看 actual rows、materialize 次数和耗时。</p>
+
+<h2 id="q-700">type 列的优劣顺序是怎样的？各值含义是什么？</h2>
+
+<p><strong>解答：</strong><code>type</code> 描述访问方式。<code>system</code> 是只有一行的特殊 const 表，<code>const</code> 通常按主键或唯一键常量定位至多一行。<code>eq_ref</code> 对前面表的每组组合按唯一非空键匹配至多一行。<code>ref</code> 按索引等值查找，可能返回多行。<code>ref_or_null</code> 还会查 NULL。<code>range</code> 做范围访问，<code>index_merge</code> 合并同表多个索引扫描结果，<code>index</code> 是全索引扫描，<code>ALL</code> 是全表扫描。另有全文检索的 <code>fulltext</code> 和部分 IN 子查询的 <code>unique_subquery</code>、<code>index_subquery</code>。<strong>不能据此给实际耗时排固定顺序。</strong>小表全扫可能很便宜，反复执行的 ref 查找却可能产生大量回表。结合实际行数、循环次数和耗时判断。</p>
+
+<p><strong>追问：</strong>为什么 <code>type=index</code> 也不一定安全？</p>
+
+<p><strong>追问解答：</strong>它可能是全索引扫描，行数仍接近全表；若索引不覆盖，还可能大量回表，成本更高。<code>index</code> 只说明访问路径，不表示高选择性。结合 rows、filtered、Extra 和 EXPLAIN ANALYZE，尤其检查慢查询在数据量增长时是否线性恶化。</p>
+
+<h2 id="q-701">possible_keys、key、key_len、rows 该怎么看？</h2>
+
+<p><strong>解答：</strong><code>possible_keys</code> 列出用于查找行的候选索引，<code>key</code> 表示计划选择的索引。为覆盖查询而扫描的索引可能不在候选查找列表中。<code>key_len</code> 是计划使用的键长度，以字节计，受列类型、字符集、变长编码和可空性影响。它有助于推断用到哪些键列，不能单凭长短评估效率。<code>rows</code> 是预计检查的行数，嵌套循环还要考虑内层被调用多少次。统计采样、数据倾斜与列间相关性都可能造成估算偏差。参见<a href="./mysql-09-optimization.html#analyze">实际行数与 loops 的算例</a>。</p>
+
+<p><strong>追问：</strong>发现 rows 估算严重失真时怎么处理？</p>
+
+<p><strong>追问解答：</strong>先用 EXPLAIN ANALYZE 确认实际行数和瓶颈，再检查统计采样/更新时间、数据分布、列相关与参数类型；可 ANALYZE TABLE、维护直方图、改复合索引或改写谓词。强制索引只适合作为验证/短期兜底，需监控数据分布变化后的反效果。</p>
+
+<h2 id="q-702">filtered 和 Extra 里的关键信息怎么解读？</h2>
+
+<p><strong>解答：</strong><code>filtered</code> 是预计经过表条件过滤后保留的百分比。若 rows 为 2,000、filtered 为 5%，预计保留 100 行供后续处理。100 表示预计不会再过滤掉记录，即使全表扫描也可能达到 100。不能凭这个值判断索引是否覆盖。<code>Extra</code> 中的 <code>Using filesort</code> 表示需要额外排序，<code>Using temporary</code> 提示使用内部临时表，两者都不能单独证明发生磁盘 I/O。<code>Using index</code> 通常表示索引覆盖所需列，仍要看扫描量。</p>
+
+<p><strong>追问：</strong><code>Using index</code> 与 <code>Using index condition</code> 分别代表什么？</p>
+
+<p><strong>追问解答：</strong><code>Using index</code> 通常表示覆盖索引：引擎从索引即可返回所需列；<code>Using index condition</code> 是 ICP：先在索引上判断部分条件，减少不必要的回表，但仍可能回表取列。两者不是同一层级“用了索引”的同义词，应结合 key、SELECT 列与实际回表次数判断。</p>
+
+<p><a href="./study-000-overview.html">专题目录</a> · <a href="./study-240-references.html">资料来源与版权说明</a></p>

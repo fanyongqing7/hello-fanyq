@@ -8,6 +8,34 @@ const { parsePost, readCategories } = require("../scripts/build-blog.cjs");
 const source = join(__dirname, "../content/blog");
 const output = join(__dirname, "../dist");
 
+// 独立按源码约定读取文章：普通栏目直接放文章，面试栏目先按方向分组。只读到文章层，不进入附件。
+function* articleFiles(group, child) {
+  const directory = join(source, group, child);
+  // 项目的分类清单即使暂时没有文章也应保留对应源目录。
+  assert.ok(fs.existsSync(directory), "缺少分类目录 " + directory);
+  const folders = [];
+  if (child === "interview") {
+    // 核对仓库中所有面试文章已归档，避免把遗留的平铺文章误认为空方向。
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      // 忽略本地系统文件及用于保留空目录的占位文件。
+      if (!entry.isDirectory()) continue;
+      assert.ok(!fs.existsSync(join(directory, entry.name, "index.html")), "面试文章尚未归档 " + entry.name);
+      folders.push(entry.name);
+    }
+  } else {
+    // 普通技术笔记直接位于二级分类下，不应多出一层目录。
+    folders.push("");
+  }
+  // 只用文章文件夹名构造预期网址，方向名留作面试分区的独立校验依据。
+  for (const direction of folders) {
+    for (const entry of fs.readdirSync(join(directory, direction), { withFileTypes: true })) {
+      // 只读取完整文章目录，目录外的元数据不计入篇数。
+      if (!entry.isDirectory()) continue;
+      yield { group, child, direction, name: entry.name + ".html", file: join(directory, direction, entry.name, "index.html") };
+    }
+  }
+}
+
 // 首页与博客内页支持离线打开，404 则可能由任意深度的缺失网址触发，分别校验图标路径。
 test("首页、博客内页和 404 都能引用已发布的标签页图标", () => {
   // 覆盖公共模板的两种相对路径及独立生成的 404 根路径，避免内页错用首页地址。
@@ -33,25 +61,25 @@ test("所有公开 HTML 正文都按目录归类，共用阅读页且站内链�
   // 为两级分类预留空列表，即使专题没有源目录，也要验证对应页面和入口。
   const groups = readCategories(join(source, "categories.json"));
   const lists = new Map();
+  // 面试直链按源码技术方向独立核对，不能只用总篇数判断是否遗漏或跨组重复。
+  const related = new Map();
+  const parents = new Map();
   const articles = [];
   for (const group of groups) {
     // 一级目录仅作汇总，文章源文件应全部位于二级目录中的独立文章文件夹内。
     lists.set(group.id, []);
+    related.set(group.id, []);
     for (const child of group.children) {
-      // 项目源码保留清单中的每个二级目录，即使暂时没有文章也便于直接新建。
+      // 面试各方向在网页上仍共同归入原二级分类。
       lists.set(child.id, []);
-      const directory = join(source, group.id, child.id);
-      assert.ok(fs.existsSync(directory), "缺少分类目录 " + directory);
-      // 只读取文章这一层，防止把系统文件或附件中的 index.html 当作另一篇文章。
-      for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
-        articles.push({ group: group.id, child: child.id, name: entry.name + ".html", file: join(directory, entry.name, "index.html") });
-      }
+      related.set(child.id, []);
+      parents.set(child.id, group.id);
+      articles.push(...articleFiles(group.id, child.id));
     }
   }
   let count = 0;
   // 正文位置决定分类，最终访问地址仍然只取文章目录名。
-  for (const { file, name, group, child } of articles) {
+  for (const { file, name, group, child, direction } of articles) {
     const { meta, body } = parsePost(fs.readFileSync(file, "utf8"), file);
     // 同时识别带稳定题号的问答和已标明的面试文章。普通教程里的疑问句不代表整篇是面试题。
     const question = /<h[2-5]\b[^>]*\bid="q-\d+"/.test(body) && body.includes("<strong>解答：</strong>");
@@ -66,6 +94,11 @@ test("所有公开 HTML 正文都按目录归类，共用阅读页且站内链�
     // 同一篇文章只在所属的一级、二级列表中各出现一次。
     lists.get(group).push(name);
     lists.get(child).push(name);
+    // 综合面经只出现在原栏目，其他已公开题目还应从方向页及所属一级分类直达。
+    if (child === "interview" && direction !== "general") {
+      related.get(direction).push(name);
+      related.get(parents.get(direction)).push(name);
+    }
     count++;
     // 每篇文章都能通过归档与站点地图找到，并且只使用公共模板提供的主标题。
     assert.ok(archive.includes('href="./' + name + '"'), name);
@@ -79,18 +112,37 @@ test("所有公开 HTML 正文都按目录归类，共用阅读页且站内链�
       assert.ok(fs.existsSync(join(output, "blog", decodeURIComponent(url))), name + " -> " + url);
     }
   }
-  // 从首页和站点地图核对全部分类入口，逐个对照标题链接，防止跨组混入、遗漏或重复。
+  // 首页只保留一级入口。逐个检查上级页面的专题导航，让所有二级页面仍能从首页两步抵达。
+  for (const group of groups) {
+    assert.ok(home.includes('href="./blog/category-' + group.id + '.html"'), group.id);
+    const parent = fs.readFileSync(join(output, "blog/category-" + group.id + ".html"), "utf8");
+    const rail = parent.match(/<nav class="category-switch"[^>]*>[\s\S]*?<\/nav>/)[0];
+    // 空专题也需可从目录打开，不能被文章数量过滤掉。
+    for (const child of group.children) {
+      assert.ok(!home.includes('href="./blog/category-' + child.id + '.html"'), child.id);
+      assert.ok(rail.includes('href="./category-' + child.id + '.html"'), child.id);
+    }
+  }
+  // 逐个对照站点地图和标题链接，防止跨组混入、遗漏或重复。
   for (const [id, expected] of lists) {
     const url = "blog/category-" + id + ".html";
-    assert.ok(home.includes('href="./' + url + '"'), id);
     assert.ok(sitemap.includes("/" + url + "</loc>"), id);
-    // 标题和阅读全文指向同一文章，只提取标题并忽略排序，让测试仅约束分类归属。
+    // 只检查专题目录本身，文章和面试的统计应独立放在内容区。
     const html = fs.readFileSync(join(output, url), "utf8");
+    const tabs = html.match(/<nav class="category-switch"[^>]*>[\s\S]*?<\/nav>/)[0];
+    assert.doesNotMatch(tabs, /<span\b|待更新|面试 \d+|\d+ 篇/, id);
+    // 标题和阅读全文指向同一文章，只提取标题并忽略排序，让测试仅约束分类归属。
     const names = [];
     for (const [, name] of html.matchAll(/class="post-title">\s*<a href="\.\/([^"]+)"/g)) names.push(name);
     assert.deepEqual(names.sort(), expected.sort(), id);
-    // 空栏目必须有明确提示或指向面试专题。原技术页不重复输出问答文章。
-    if (!expected.length) assert.match(html, /这个分类还没有文章。|href="\.\/category-interview\.html#topic-/, id);
+    // 只读取关联分区，排除面试总页的原始问答条目，逐个对比地址和独立计数。
+    const section = html.match(/<section class="related-interviews"[\s\S]*?<\/section>/)?.[0] || "";
+    const links = [];
+    for (const [, name] of section.matchAll(/href="\.\/([^"]+)" class="interview-link"/g)) links.push(name);
+    assert.deepEqual(links.sort(), related.get(id).sort(), id);
+    // 有题目就显示准确数字，完全无内容时才显示空提示。
+    if (links.length) assert.ok(section.includes('class="category-count">' + links.length + '</span>'), id);
+    assert.equal(html.includes("这个分类还没有文章。"), !expected.length && !links.length, id);
   }
   // 保留原文及迁入专题的最低数量，允许日常新增文章或草稿。
   assert.ok(count >= 12 + 241);
@@ -111,15 +163,14 @@ test("面试目录按技术方向保留单篇入口，原技术页指向真实�
       assert.ok(technology.includes('href="./category-interview.html#topic-' + id + '"'), id);
     }
   }
-  // 逐篇验证每个公开的面试目录，未指定方向的文章统一进入综合区。
-  const directory = join(source, "growth/interview");
-  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-    // 只检查文章文件夹，跳过目录占位文件和本地系统文件。
-    if (!entry.isDirectory()) continue;
-    const file = join(directory, entry.name, "index.html");
+  // 按文件夹校验每篇面试文章实际出现的分区，综合与面经的网页锚点继续使用 interview。
+  for (const { file, name, direction } of articleFiles("growth", "interview")) {
     const { meta } = parsePost(fs.readFileSync(file, "utf8"), file);
+    const topic = direction === "general" ? "interview" : direction;
+    // 保留历史文章的技术方向，避免归档时无意改变其归属。
+    if (meta.topic !== undefined) assert.equal(direction, meta.topic, file);
     // 草稿不公开，不能要求分区中预留其链接。
-    if (!meta.draft) assert.ok(topics.get(meta.topic || "interview")?.includes('href="./' + entry.name + '.html"'), file);
+    if (!meta.draft) assert.ok(topics.get(topic)?.includes('href="./' + name + '"'), file);
   }
   // 固定站点中用户指出的两个实例，防止源数据和渲染同时丢失技术方向后错误通过。
   assert.match(topics.get("redis"), /study-117-redis\.html/);

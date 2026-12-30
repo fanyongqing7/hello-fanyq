@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="430" viewBox="0 0 720 430" role="img" aria-labelledby="title desc">
+  <title id="title">两次提交之间，进程退出了</title>
+  <desc id="desc">上方先确认消费，再写积分，退出后可能漏发。下方先提交积分，再确认消费，退出后会有重试机会。两条路径都在第一步完成后、第二步开始前发生故障。</desc>
+  <rect width="720" height="430" rx="20" fill="#faf7f0"/>
+  <g font-family="'PingFang SC','Microsoft YaHei',sans-serif" fill="#19334b">
+    <text x="30" y="47" font-weight="700" font-size="26">两次提交之间，进程退出了</text>
+    <text x="687" y="47" text-anchor="end" font-size="20" fill="#476272">时间向右 →</text>
+    <!-- 虚线两侧对齐两种做法的第一步和未能执行的第二步，便于比较先后顺序。 -->
+    <path d="M258 100V360" fill="none" stroke="#aa462a" stroke-width="2.5" stroke-dasharray="5 6"/>
+    <g font-size="19" fill="#476272" text-anchor="middle">
+      <text x="120" y="100">已完成</text>
+      <text x="258" y="91" fill="#a14122" font-weight="700">宕机</text>
+      <text x="391" y="100">未执行</text>
+      <text x="601" y="100">恢复后</text>
+    </g>
+    <path d="M201 153H322M201 291H322" stroke="#6c8390" stroke-width="2" stroke-dasharray="5 4"/>
+    <path d="M248 143l20 20m0-20-20 20m0 118 20 20m0-20-20 20" fill="none" stroke="#ac4526" stroke-width="5"/>
+    <!-- 只用实色表示已成功的操作，未执行的操作保持虚线边框，灰度打印时也能读懂。 -->
+    <g fill="#193b59">
+      <rect x="30" y="122" width="180" height="62" rx="9"/>
+      <rect x="30" y="260" width="180" height="62" rx="9"/>
+    </g>
+    <g fill="none" stroke="#657f90" stroke-width="2" stroke-dasharray="6 5">
+      <rect x="302" y="122" width="178" height="62" rx="9"/>
+      <rect x="302" y="260" width="178" height="62" rx="9"/>
+    </g>
+    <g text-anchor="middle" font-size="23" font-weight="600">
+      <text x="120" y="161" fill="#fff">确认消费</text>
+      <text x="391" y="161">提交积分</text>
+      <text x="601" y="161" fill="#a14122">可能漏发</text>
+      <text x="120" y="299" fill="#fff">提交积分</text>
+      <text x="391" y="299">确认消费</text>
+      <text x="601" y="299" fill="#00695f">可能重投</text>
+    </g>
+    <g font-size="19">
+      <text x="302" y="219">进度已推进，积分没有入账。</text>
+      <text x="302" y="357">积分已入账，重投时查唯一流水。</text>
+    </g>
+    <path d="M30 380H690" stroke="#c8d0d0"/>
+    <text x="30" y="409" font-size="18" fill="#476272">前提　数据库和消费进度独立提交，未确认的任务可以恢复。</text>
+  </g>
+</svg>

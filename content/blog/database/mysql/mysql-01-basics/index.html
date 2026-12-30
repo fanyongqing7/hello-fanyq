@@ -1,0 +1,66 @@
+<!--
+title: MySQL 01｜从一张订单表复习约束、字段类型与 SQL 语义
+date: 2026-12-23
+summary: 一个用户没有下过单，另一个只有未支付订单。用这两行数据检验 LEFT JOIN、NULL、COUNT 和字段选型，再回答范式、外键与清表的追问。
+tags: [MySQL, SQL, 数据库设计]
+-->
+<p><a href="./mysql-00-guide.html">复习地图</a> · 第 01 / 15 篇 · <a href="#quiz">先做自测</a></p>
+<blockquote><p><strong>30 秒回答</strong>　设计订单表时，先说清一行代表一笔订单还是一件商品，再定主键、业务唯一键和关联关系。金额要精确，时间要约定时区，未支付要能和零元支付区分。查询时先判断连接后每行代表什么，再决定数行、数订单还是数人。</p></blockquote>
+
+<h2 id="model">订单为什么放在关系型数据库里？</h2>
+<p>下单要求订单头和明细一起提交，同一个请求重试只能生成一笔订单，还要按用户和时间查历史。关系表、唯一约束、事务和索引恰好能表达这几件事。数据库是被管理的数据集合，MySQL 是管理这些数据的系统，SQL 是操作数据的语言，InnoDB 是负责存储和事务的引擎。</p>
+<p>比较 MySQL 与 PostgreSQL，可以拿同一张订单表，分别看约束、查询计划、驱动支持和现有团队的恢复演练。对“每个用户只允许一张未关闭购物车”，PostgreSQL 能用<a href="https://www.postgresql.org/docs/current/indexes-partial.html">带条件的唯一索引</a>，MySQL 可考虑<a href="./mysql-13-design.html#soft-delete">生成列结合唯一索引</a>。如果访问模式变为按键读取可重建的热门商品信息，Redis 也值得评估。NoSQL 覆盖键值、文档等多种模型，各产品的事务和查询能力需要分别判断。</p>
+
+<h2 id="keys">同一张明细表，按三步拆开</h2>
+<p>设一件商品在同一订单只出现一次，候选键是 <code>(order_id, sku_id)</code>。允许同一商品分两行参加不同活动时，这个假设失效，改用 <code>(order_id, line_no)</code> 标识明细。</p>
+<table>
+<thead><tr><th>检查点</th><th>问题</th><th>怎样调整</th></tr></thead>
+<tbody>
+<tr><td>第一范式</td><td>一列放逗号分隔的商品清单，无法逐项约束数量</td><td>按明细拆行，每行存一个商品和数量</td></tr>
+<tr><td>第二范式</td><td>下单时间只依赖 order_id，依赖组合键的一部分</td><td>移到订单头，明细只保留依赖完整候选键的属性</td></tr>
+<tr><td>第三范式</td><td>订单号决定用户号，用户号决定当前会员等级</td><td>当前等级留在用户表，避免修改时漏掉历史订单</td></tr>
+</tbody>
+</table>
+<p>下单时享受的折扣和成交单价则是这笔交易的事实，商品涨价不能改写它。为加快列表查询而冗余明细总额属于另一个决策，需说明由谁计算、退款如何处理、汇总不对如何重算。</p>
+<p><strong>主键</strong>唯一且非空，每表最多一个。<strong>唯一键</strong>可以有多个，业务上用 <code>UNIQUE(user_id, request_id)</code> 拦住重复请求，两列均须非空。MySQL 允许唯一索引里出现多个 NULL。<strong>外键</strong>约束引用关系，同库能防止写入不存在的订单号。跨库拆分或级联成本过高时，若由应用负责，要处理父行并发删除、孤儿记录和补偿，只先查一次父表仍有竞态。</p>
+
+<h2 id="types">字段怎么选，追问到 Java 如何映射</h2>
+<table>
+<thead><tr><th>字段</th><th>建议与理由</th><th>容易漏掉的边界</th></tr></thead>
+<tbody>
+<tr><td>订单 ID</td><td>INT 4 字节，BIGINT 8 字节。估算寿命、写入量和跳号后选型</td><td>有符号 BIGINT 可映射 long。BIGINT UNSIGNED 的上半段超出 long 正数范围</td></tr>
+<tr><td>币种、备注</td><td>固定三位币种可用 CHAR(3)，可变备注用 VARCHAR。CHAR 会补空格，读取时通常去掉尾空格</td><td>VARCHAR 保存尾空格。比较时是否忽略尾空格取决于排序规则，区分大小写也要单独确认</td></tr>
+<tr><td>支付金额</td><td>DECIMAL(12,2) 表示共 12 位、其中 2 位小数，Java 用 BigDecimal。也可约定最小单位后用整数</td><td>FLOAT、DOUBLE 是近似数。即便使用定点数，逐行舍入与汇总后舍入也可能不同，需约定币种和规则</td></tr>
+<tr><td>支付时间</td><td>TIMESTAMP 按会话时区与 UTC 互转，范围到 2038 年。DATETIME 表示日历值，可覆盖更远的预约时间</td><td>8.4 中无小数时分别占 4 和 5 字节，小数秒再加 0–3 字节。连接池、驱动、业务时区都需核对</td></tr>
+<tr><td>支付凭证</td><td>未付款可为 NULL，空字符串是已知的空值。业务必填项用 NOT NULL，防止未知值进入计算</td><td>用 IS NULL 判断。零元支付已有支付记录，不能靠金额为 0 推断未支付</td></tr>
+</tbody>
+</table>
+<p><strong>VARCHAR(100) 与 VARCHAR(255) 存同一个“猫”，相差 155 字节吗？</strong>括号限制字符数，实际内容在 utf8mb4 下占 3 字节。两者声明的最大字节数分别为 400 和 1020，按 MySQL 类型存储规则均需两字节长度前缀。行格式另有开销。单列上限还受整行 65,535 字节限制、其他列和字符集影响，索引长度另算。<code>utf8mb3</code> 无法存储某些四字节字符，8.4 的 <code>utf8</code> 仍是它的弃用别名，新设计明确写 <code>utf8mb4</code>。</p>
+
+<p><strong>最多能声明多少个字符？</strong>以只有一列、非空、utf8mb4 的理想化表为例，先从<a href="https://dev.mysql.com/doc/refman/8.4/en/column-count-limit.html">整行上限</a>扣除两字节长度，再按每字符最多四字节折算，向下取整得到 16,383。加上其他列以后就得重新算。索引能否覆盖整列，还要单独看索引键的字节上限。</p>
+
+<h2 id="join">三名用户，为什么统计出来少了两人？</h2>
+<p>甲有两笔已支付订单和一笔待支付订单，乙只有一笔待支付订单，丙没有订单。要求保留所有用户，统计已支付订单数。假设一笔订单只有一行，<code>orders.id</code> 非空。</p>
+<pre><code>-- 从全部用户出发，用右表非空主键计数，未匹配的占位行不算订单。
+SELECT u.id, COUNT(o.id) AS paid_count
+FROM users AS u
+-- 支付状态限制可匹配的订单，未匹配的用户依然保留。
+LEFT JOIN orders AS o ON o.user_id = u.id AND o.status = 'PAID'
+GROUP BY u.id
+ORDER BY u.id;</code></pre>
+<p>正确结果是甲 2、乙 0、丙 0。把状态条件移到 WHERE 后，乙和丙都被过滤掉。改成 <code>COUNT(*)</code> 或 <code>COUNT(1)</code>，两人各有一行补空记录，结果会变成 2、1、1。再连订单明细可能把甲的订单重复计数，可先按订单聚合明细或统计不同订单号。</p>
+<p>逻辑上可按 <code>FROM / JOIN / ON → WHERE → GROUP BY → HAVING → 窗口计算 → SELECT 输出 → DISTINCT → ORDER BY → LIMIT</code> 推导。WHERE 筛行，HAVING 筛组。实际访问顺序由优化器决定。INNER JOIN 只保留匹配，LEFT JOIN 还保留没有匹配的左行。</p>
+<ul>
+<li><strong>只需判断存在性</strong>　IN 适合表达集合成员关系，EXISTS 判断子查询是否有行。优化器可能把两者转成类似的半连接计划。若子查询可能返回 NULL，<code>NOT IN</code> 的结果可能为未知，反查无订单用户时可用关联的 NOT EXISTS。</li>
+<li><strong>合并昨日与今日的记录</strong>　UNION 按整行去重，UNION ALL 保留重复。若两条不同订单只投影同一个金额，UNION 会误删一条面值相同的记录。</li>
+<li><strong>删除前先区分目标</strong>　普通 InnoDB 表上，DELETE 可带条件，未提交时可回滚。TRUNCATE 清空并重置自增计数，DROP TABLE 删除表定义。后两者涉及隐式提交，不能靠业务事务撤销。外键也可能阻止操作。</li>
+</ul>
+
+<h2 id="quiz">口述自测 · 换个条件再答</h2>
+<details><summary>用户甲有两笔各 100 元的订单，明细共五行，SUM(DISTINCT amount) 可以修正重复吗？</summary><p>会算成 100。先按订单号去重或汇总明细，再按用户求和才是 200。去重的对象是订单身份，金额不能区分订单。</p></details>
+<details><summary>所有行都没有支付时间，COUNT(paid_at)、COUNT(*) 和 SUM(amount) 分别是什么？</summary><p>假设有三条记录，前两项分别是 0 和 3。SUM 取决于 amount 的实际值，不能从 paid_at 推断。若一行都没匹配且不分组，两个 COUNT 都为 0，SUM 为 NULL。</p></details>
+<details><summary>一笔订单里两个商品都打了折，折扣率应存在用户表吗？</summary><p>先问折扣按订单还是按商品生效。历史折扣应记录在成交时对应的订单头或明细上。用户当前等级变化不能重算历史成交金额。</p></details>
+<p>原题回练 · <a href="./study-094-database.html#q-613">三大范式</a> · <a href="./study-095-database.html#q-619">SQL 与 NoSQL</a> · <a href="./study-096-database.html#q-623">字符集</a> · <a href="./study-100-mysql.html#q-648">精确金额</a> · <a href="./study-115-mysql.html#q-723">时间类型</a></p>
+<p>查证 · <a href="https://dev.mysql.com/doc/refman/8.4/en/storage-requirements.html">类型存储开销</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/datetime.html">时区与范围</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/aggregate-functions.html">聚合函数</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/constraint-foreign-key.html">外键约束</a></p>
+<hr>
+<p><a href="./mysql-00-guide.html">复习地图</a> · <a href="./mysql-02-execution.html">下一篇　02 一条 SQL 的执行过程 →</a></p>

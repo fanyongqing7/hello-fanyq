@@ -1,0 +1,116 @@
+<!--
+title: MySQL 09｜读懂 EXPLAIN ANALYZE，优化分页、统计与批量写入
+date: 2026-12-23
+summary: 沿着订单列表从计划估算走到实际行数与耗时，推算内层循环的工作量。比较深分页的两种改法，检查 COUNT、JOIN、分组和排序的语义，再规划大表 DDL。
+tags: [MySQL, EXPLAIN, SQL 优化, 深分页, 在线 DDL]
+-->
+<p><a href="./mysql-00-guide.html">复习地图</a> · 第 09 / 15 篇</p>
+<p>同一条订单列表查询，第一页 20 毫秒，翻到第 5,001 页要 2 秒。两条计划的 <code>key</code> 列都填着同一个索引。接下来应该比较什么？本篇用一组推演数据练习，不把示意耗时作为实测结果。</p>
+<blockquote><p><strong>30 秒回答</strong>　先固定参数、数据分布和返回顺序。用 EXPLAIN 看访问路径、估计行数与额外排序，再在可控环境用 EXPLAIN ANALYZE 看每层实际输出、循环次数和耗时。从最早出现大量无效读取或估算偏差的节点入手。深分页即使顺着索引读，也要跳过前面的记录。改成游标续查，或先取窄索引里的主键，再验证结果、延迟和写入成本。</p></blockquote>
+
+<h2 id="explain">第一步 · 从传统执行计划读出工作量</h2>
+<p>假设 MySQL 8.4、InnoDB，<code>orders</code> 包含 <code>id BIGINT PRIMARY KEY</code>、<code>user_id BIGINT</code>、<code>status VARCHAR(16)</code>、<code>created_at DATETIME</code>、<code>amount DECIMAL(12,2)</code>，这些列均非空。有升序二级索引 <code>idx_user_status_time(user_id, status, created_at, id)</code>。本例用户 7 有超过 100,020 条已支付订单，练习时可以按数据量缩小偏移。</p>
+<pre><code>-- 普通 EXPLAIN 查看计划估算。保留实际投影、筛选和排序，以免改成只查主键后得到不同计划。
+EXPLAIN FORMAT=TRADITIONAL
+SELECT id, created_at, amount FROM orders
+WHERE user_id = 7 AND status = 'PAID'
+ORDER BY created_at DESC, id DESC
+LIMIT 100000, 20;</code></pre>
+<table>
+<thead><tr><th>字段</th><th>先问什么</th><th>怎样解释</th></tr></thead>
+<tbody>
+<tr><td>id、select_type</td><td>属于哪个查询块？</td><td>看 SIMPLE、PRIMARY、SUBQUERY、DERIVED、UNION 等。优化器可合并、物化或改写查询块，不能只按 id 大小推断时间顺序</td></tr>
+<tr><td>table、partitions</td><td>读哪个表、别名或中间结果？</td><td>分区表还要核对裁剪范围。普通非分区表的 partitions 通常为 NULL</td></tr>
+<tr><td>type</td><td>怎么找到候选行？</td><td>const 常见于唯一键常量点查，eq_ref 表示对前表每组匹配至多一行，ref 可匹配多行，range 扫范围，index_merge 合并多个索引，index 扫整棵索引，ALL 扫表</td></tr>
+<tr><td>possible_keys、key</td><td>可以按哪些键查找，最终选了什么？</td><td>按索引顺序扫描或为了覆盖读到的 key 可能不在候选查找列表里。选中索引也要结合访问量判断</td></tr>
+<tr><td>key_len、ref</td><td>定位用了多宽的键，拿什么值比较？</td><td>key_len 是计划使用的最大键长度，按字节计，受字符集、变长编码和可空性影响。ref 可显示常量、外表列或表达式</td></tr>
+<tr><td>rows、filtered</td><td>每轮估计要检查多少行，剩多少？</td><td>若 rows 为 2,000、filtered 为 5%，预计留下 100 行供后续处理。嵌套循环还要乘外层调用次数，LIMIT 也可能提前终止</td></tr>
+<tr><td>Extra</td><td>还做了哪些工作？</td><td>Using where 有额外条件判断，Using index 表示覆盖，Using index condition 是索引条件下推，Backward index scan 表示反向扫描</td></tr>
+</tbody>
+</table>
+<p><code>Using filesort</code> 表示需要额外排序，可能完全在内存里完成。<code>Using temporary</code> 提示使用内部临时表，不能据此断言已经写入磁盘。先看进入排序或聚合的行数、行宽以及是否能提前停止。对少量结果排序，有时比沿另一棵索引扫描大量不匹配记录更快。</p>
+<p>用 <code>FORMAT=TREE</code> 看父子节点和连接算法，<code>FORMAT=JSON</code> 可进一步看所用键列、条件和成本信息。普通 EXPLAIN 用于查看估计计划。<strong>EXPLAIN ANALYZE 会实际执行语句。</strong>下面只在有代表性、可控负载的练习库对只读 SELECT 使用，避免重放生产慢查询或修改数据。</p>
+
+<h2 id="analyze">第二步 · 用实际行数和 loops 纠正直觉</h2>
+<p>先缩小到一页，给订单补上用户姓名。另有 <code>users(id BIGINT PRIMARY KEY, name VARCHAR(80))</code>，每个订单关联一个用户。下面按主键范围取一批订单，观察连接中到底重复执行了多少次查找。</p>
+<pre><code>-- 在练习库实际运行只读查询，显式指定树形输出。观察内层循环次数是否接近外层输出行数。
+EXPLAIN ANALYZE FORMAT=TREE
+SELECT o.id, u.name FROM orders AS o
+JOIN users AS u ON u.id = o.user_id
+WHERE o.id BETWEEN 1001 AND 1100;</code></pre>
+<p>假设 100 笔订单都存在，也都能关联到用户。下面是简化的示意计划，省略表达式细节，真实成本、行数和算法由数据决定。</p>
+<pre><code>→ Nested loop inner join  (cost=68 rows=100)
+    (actual time=0.05..1.50 rows=100 loops=1)
+    → Index range scan on o using PRIMARY  (cost=23 rows=100)
+        (actual time=0.03..0.20 rows=100 loops=1)
+    → Single-row index lookup on u using PRIMARY  (cost=0.35 rows=1)
+        (actual time=0.010..0.011 rows=1 loops=100)</code></pre>
+<ol>
+<li><strong>看估算。</strong><code>cost</code> 是优化器比较计划的成本单位，不能当毫秒。前一个 <code>rows</code> 为估计输出。传统表格里的 rows 表示估计检查量，对比时要对齐过滤发生在哪一层。</li>
+<li><strong>看实际工作量。</strong>后一个 <code>rows</code> 是每次循环平均输出，<code>loops</code> 为执行次数。最内层每次返回 1 行、循环 100 次，共约 100 行。如果换成一对多明细，每轮 30 行、循环 10,000 次，就应解释 30 万行的去向。</li>
+<li><strong>看时间。</strong><code>actual time=a..b</code> 是每轮平均从开始到首行、到该轮执行结束的毫秒数。内层约耗 <code>0.011 × 100 = 1.1</code> 毫秒。父节点包含子节点时间，不能把三行时间加成总时长。顶层约 1.50 毫秒，也不包含完整的应用排队与网络传输时间。</li>
+<li><strong>找第一个偏差。</strong>若最底层预计返回 100 行、实际却有 10 万行，先检查参数是否命中大客户、统计信息是否陈旧、条件是否相关。若下层准确但连接后陡增，核实关联键是否唯一、是否漏了租户条件。若下层很快、排序节点首行很慢，检查排序输入规模。</li>
+</ol>
+<p>估算失准时，先用同一模板比较热门值和普通值。在受控环境评估 <code>ANALYZE TABLE</code> 更新索引统计，分布倾斜且缺少有效统计的列可评估直方图。单列直方图不能描述所有列间相关性。这些操作会修改统计信息，可能影响别的查询计划，应记录变更前后结果，别在高峰期直接尝试。若仍不明白为什么放弃某个候选索引，可在测试会话使用 <code>optimizer_trace</code> 核对各方案的成本。</p>
+
+<h2 id="pagination">第 5,001 页 · 取下一页与跳到某页是两种需求</h2>
+<p>每页 20 条，<code>(5001 − 1) × 20 = 100000</code>。即使索引已排好序、没有额外过滤，也要找到前 100,020 条符合条件的记录，再丢掉 100,000 条。B+ 树按键值找位置，没有为当前事务、当前筛选条件保存“第十万条”的直接地址。</p>
+<h3 id="cursor">只需继续向后翻，带上上一页的最后一个键</h3>
+<pre><code>-- 假设上页最后一条为 2026-12-22 10:00:00、编号 420。沿用原用户、状态以及相同的双列降序。
+SELECT id, created_at, amount FROM orders
+WHERE user_id = 7 AND status = 'PAID'
+  -- 先取更早的订单，同一时刻只保留更小的编号，避免重读边界行或跳过同秒订单。
+  AND (created_at &lt; '2026-12-22 10:00:00'
+       OR (created_at = '2026-12-22 10:00:00' AND id &lt; 420))
+ORDER BY created_at DESC, id DESC
+LIMIT 20;</code></pre>
+<p>如果同秒还有 419 和 418，单用时间小于边界会漏掉它们，用小于等于又会读到 420。游标须包含完整排序值，精度与列一致。用户和筛选条件变更时应重新开始，用户权限由服务端核验。这个方案可从边界附近定位，但不能直接跳到一个未知页码。跨请求期间状态改变或排序键被修改，仍可能发生结果变化。严谨导出需另定快照或固定结果集方案。</p>
+<h3 id="deferred-join">必须跳到具体页码，先读窄索引再取金额</h3>
+<pre><code>-- 外层只给本页主键取金额。外层显式排序，不能依赖派生表的输出顺序。
+SELECT o.id, o.created_at, o.amount
+FROM (
+  -- 内层覆盖筛选列与排序列，仍要跳过 100000 条，但可减少为跳过的行读取完整订单。
+  SELECT id, created_at FROM orders
+  WHERE user_id = 7 AND status = 'PAID'
+  ORDER BY created_at DESC, id DESC LIMIT 100000, 20
+) AS page_ids
+JOIN orders AS o ON o.id = page_ids.id
+ORDER BY page_ids.created_at DESC, page_ids.id DESC;</code></pre>
+<p>这叫延迟关联。预期内层丢弃大量索引记录，外层只需为 20 个主键查完整行。核对实际计划是否按这个顺序访问。原查询若本来已经覆盖，新增的关联和物化可能让它更慢。做对照时要在相同数据视图下比较完整的有序 ID 列表，包括恰好跨页的同秒订单和空页。</p>
+
+<h2 id="count">COUNT、排序与分组 · 一定要知道精确总页数吗？</h2>
+<p>InnoDB 要按当前事务可见性计数。同一时刻不同快照能看见不同的行数。无 WHERE、无 GROUP BY 的简单 <code>COUNT(*)</code> 通常扫描最小的可用二级索引，没有二级索引时扫描聚簇索引。带条件的计数则要重新评估过滤路径。<code>COUNT(1)</code> 和 <code>COUNT(*)</code> 都计行数，<code>COUNT(列)</code> 忽略 NULL，<code>COUNT(DISTINCT 列)</code> 还要去重。</p>
+<p>如果页面只问“还有下一页吗”，每次多取 1 条，返回前 20 条并由第 21 条是否存在决定是否继续。下一页的游标仍取第 20 条。若要求精确总数，就要说明统计时点和筛选条件。允许延迟的看板可用汇总表，但要处理退款、重复事件和定期对账，不能把估算行数交给财务核对。</p>
+<pre><code>-- 单独看聚合查询。主例索引的前两列恰是分组键，其后是要求最大值的时间列。
+EXPLAIN FORMAT=TRADITIONAL
+SELECT user_id, status, MAX(created_at) AS last_order_time
+FROM orders GROUP BY user_id, status;</code></pre>
+<p>满足条件时优化器可能用松散索引扫描，按组定位极值，观察 <code>Using index for group-by</code>。如果改成 <code>SUM(amount)</code>，通常每组所有符合条件的金额都要读。能利用索引按组顺序处理可以省去部分中间工作，却省不掉所需的加法。把只针对原始行的筛选尽量放在 WHERE，聚合结果条件放在 HAVING。MySQL 8.4 的 GROUP BY 不保证结果有序，需要排序就写 ORDER BY。</p>
+
+<h2 id="join">JOIN · 看连接前后的行数，再选算法</h2>
+<p>另设明细表 <code>order_items(id BIGINT PRIMARY KEY, order_id BIGINT, sku_id BIGINT)</code>，有索引 <code>(order_id, sku_id)</code>。一笔 100 元的订单有 3 条明细，直接连接后做 <code>SUM(o.amount)</code> 会把金额算成 300 元。换成 <code>SUM(DISTINCT o.amount)</code> 又会把两笔同价订单误合并。</p>
+<ul>
+<li>只关心是否含某商品，用相关 <code>EXISTS</code> 表达存在性，让优化器有机会采用半连接。需要明细总量时先聚合到每单一行再连。需要保留无明细订单时，注意把右表筛选放在 LEFT JOIN 的 ON 条件中，避免 WHERE 把补出的 NULL 行排除。</li>
+<li>外层过滤后只有 20 笔，内层按 order_id 快速定位，索引嵌套循环通常很有吸引力。若外层实际有 50 万笔，就要乘上每次查找的成本。核对关联列类型、字符集、索引前缀和每次返回的行数。</li>
+<li>两边都要读很多行且缺少适合连接的索引时，可能选择 Hash Join。看 TREE 中哪个输入用来建哈希表，另一个输入怎样探测。建表侧过大可能写临时文件。比较的是过滤后的行数、行宽与探测成本，不能只比较两张表的总记录数。</li>
+</ul>
+
+<h2 id="ddl">批量写与大表 DDL · 让一次变更可以停下来</h2>
+<p>逐行提交 10 万笔订单，假设每次调用都单独往返。改成每批 500 行的多值 INSERT，理论上可把写入请求从 10 万次降到 200 次。500 只用于算术，实际按单行大小、包大小限制、锁等待、redo 生成速度和复制延迟调整。分批提交会改变整体原子性，必须先确认业务允许部分批次独立成功。</p>
+<ol>
+<li>批量更新或删除时，记录固定的主键上界，按主键分段，批内再次校验业务状态。每批事务成功后才推进进度，记录批次范围、成功数、耗时和错误类型，失败可按业务唯一键核对后重试。避免用不断增加的 OFFSET 在刚删除过的集合中翻页。</li>
+<li>给大表增加索引时，先核对版本与具体操作。<code>INSTANT</code> 仅适用于支持的元数据级变更，创建普通二级索引需要构建索引。<code>INPLACE</code> 对某些操作仍要重建表。<code>COPY</code> 需要复制表，通常会阻塞并发写入。</li>
+<li>在同结构副本上验证所需算法和锁级别。普通二级索引可评估显式要求 <code>ALGORITHM=INPLACE, LOCK=NONE</code>，不支持时让语句报错。核对长事务、元数据锁、临时空间、新索引空间、在线变更日志以及副本追赶能力。</li>
+<li>控制发布窗口和等待时间。出现新请求堆积、磁盘余量过低或复制延迟超预算时停止扩大发布。在线操作最终切换定义仍需排他元数据锁，取消也可能耗时回滚。预先准备兼容新旧结构的应用和回退步骤，不能假设 DDL 可由普通事务回滚。</li>
+</ol>
+<p>验收时保持数据量、参数分布、缓存状态和并发可比。按普通用户与热点用户分别记录 P95、P99、扫描量、返回行数、写吞吐和副本延迟。单次 EXPLAIN ANALYZE 带有计时开销，线上接口是否改善还要以实际请求观测为准。</p>
+
+<h2 id="quiz">口述自测 · 把一条执行计划讲成一个决定</h2>
+<details><summary>追问 1 · type=ref、key 非空，查 20 条为什么仍然慢？</summary><p>ref 可以匹配许多记录。先查实际读取和过滤规模、有无额外排序、OFFSET 跳过多少项，再看是否逐条回表。还要区分等待锁与执行耗时。</p></details>
+<details><summary>追问 2 · 内层 actual time=0.02..0.04 rows=3 loops=5000，工作量有多大？</summary><p>约输出 15,000 行，累计约 200 毫秒。父节点已含内层时间，不能重复加。若只想判断存在性，要检查是否能避免返回全部匹配行。</p></details>
+<details><summary>追问 3 · 游标查和延迟关联都只返回 20 行，成本差在哪里？</summary><p>前者利用已知键值边界寻找下一批，后者依然要找出并丢弃前 N 条，只是把回表推迟到确定本页主键之后。两者对应的翻页交互不同。</p></details>
+<details><summary>追问 4 · 新索引让列表快了一半，能直接保留吗？</summary><p>先核对结果顺序和总数，再看热点参数、写操作、索引空间以及其他查询是否退化。若只是低频报表获益而核心支付写入明显变慢，要重新评估报表路径和上线方案。</p></details>
+<p>旧题复习 · <a href="./study-110-mysql.html#q-698">EXPLAIN 会不会执行</a> · <a href="./study-110-mysql.html#q-701">key_len 与 rows</a> · <a href="./study-110-mysql.html#q-702">filtered 与 Extra</a> · <a href="./study-112-mysql.html#q-712">批量写与 DDL</a></p>
+<p>MySQL 8.4 资料 · <a href="https://dev.mysql.com/doc/refman/8.4/en/explain-output.html">计划字段</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/explain.html">EXPLAIN ANALYZE</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/limit-optimization.html">LIMIT</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/aggregate-functions.html">聚合函数</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/group-by-optimization.html">分组</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/hash-joins.html">哈希连接</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html">在线 DDL 能力表</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-limitations.html">在线 DDL 限制</a></p>
+<hr>
+<p><a href="./mysql-08-logs.html">← 08 日志与恢复</a> · <a href="./mysql-00-guide.html">复习地图</a> · <a href="./mysql-10-diagnostics.html">10 线上排查 →</a></p>

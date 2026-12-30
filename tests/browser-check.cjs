@@ -22,24 +22,38 @@ assert.ok(expectedPosts >= 12 + 241);
     await page.setViewportSize({ width: 1440, height: 600 });
     await page.goto(new URL("index.html", root).href);
     assert.equal(await page.locator(".post-row,.post-title,.post-summary,.read-more").count(), 0);
-    // 每个一级分类都有聚合入口，AI 和个人成长分别收录自己的二级分类。
-    assert.equal(await page.locator("#categories a.category-title").count(), 8);
-    assert.equal(await page.locator("#categories a.category-item").count(), 38);
-    assert.equal(await page.locator('.category-card[data-category="ai"] [data-category="agent"]').count(), 1);
-    assert.equal(await page.locator('.category-card[data-category="growth"] [data-category="interview"]').count(), 1);
+    // 首页只保留八个一级分类和归档，专题在进入大类后选择，避免二级链接挤出第二屏。
+    assert.equal(await page.locator("#categories .category-card a.category-title:visible").count(), 8);
+    assert.equal(await page.locator("#categories .category-item").count(), 0);
     // 公共导航和首页不再提供独立知识库入口。
     assert.equal(await page.locator('.knowledge-card,.chapter-card,a[href*="java-guide/"]').count(), 0);
-    // 按清单顺序核对首页入口原名，保留技术名称中的数字，避免将名称误判为文章或面试篇数。
+    // 按清单核对分组锚点与目标页面，保证原有分类页的返回链接仍能定位到对应插画。
     const labels = ["全部文章 →"];
     for (const group of require("../content/blog/categories.json")) {
-      // 每组先展示一级名称，紧接着列出该组的全部二级名称。
+      // 各组应直接打开一级汇总页，不能跳过汇总页进入第一个专题。
+      assert.equal(await page.locator("#group-" + group.id + " a.category-title").getAttribute("href"), "./blog/category-" + group.id + ".html");
       labels.push(group.name);
-      for (const child of group.children) labels.push(child.name);
     }
-    // 链接内只能出现入口名称，链接外也不能残留独立统计。整段比较忽略布局导致的空白和换行。
-    assert.deepEqual(await page.locator("#categories a").allInnerTexts(), labels);
+    // 只对读者看到的文字去除首尾排版空白，装饰图形不应引入额外标题或统计。
+    const names = await page.locator("#categories a").allInnerTexts();
+    assert.deepEqual(names.map(name => name.trim()), labels);
     const directory = await page.locator("#categories").innerText();
     assert.equal(directory.replace(/\s+/g, ""), ("文章分类" + labels.join("")).replace(/\s+/g, ""));
+    // 在已有的桌面和手机视口各量一次实际布局，列数由卡片起点决定，避免只验证样式声明。
+    const checkDirectory = async columns => {
+      // 用相对距离验证从目录到页脚能完整装进一屏，不依赖平滑滚动结束的具体时刻。
+      const layout = await page.locator("#categories").evaluate(section => {
+        const starts = new Set();
+        // 每列的卡片共用水平起点，offsetLeft 不受悬停动画影响。
+        for (const card of section.querySelectorAll(".category-card")) starts.add(card.offsetLeft);
+        const height = document.querySelector(".site-footer").getBoundingClientRect().bottom - section.getBoundingClientRect().top;
+        return { columns: starts.size, height, viewport: innerHeight };
+      });
+      // 容许浏览器对分数像素取整，不放过会额外产生滚动的整行内容。
+      assert.equal(layout.columns, columns);
+      assert(layout.height <= layout.viewport + 1, "目录和页脚超出一屏 " + JSON.stringify(layout));
+    };
+    await checkDirectory(4);
     // 宽屏首页应有背景飘带，三张封面均须从本地成功加载，避免切换后出现空图。
     assert.equal(await page.locator(".page-ribbons").count(), 1);
     const scenes = page.locator(".cover-home .cover-scenes img");
@@ -99,36 +113,69 @@ assert.ok(expectedPosts >= 12 + 241);
     assert.equal(await theme.getAttribute("aria-checked"), "true");
     await theme.click();
     assert.equal(await theme.getAttribute("aria-checked"), "false");
-    // 数据库分类保留普通笔记，面试专题应仅有跳转入口，不能混入普通文章列表。
+    // 数据库分类同时提供普通文章和独立的面试直链，面试文章不能重复出现在普通文章列表。
     await page.locator('.category-title[href="./blog/category-database.html"]').click({ timeout: 3000 });
     await page.waitForURL(/blog\/category-database\.html$/, { timeout: 3000 });
     assert.equal(await page.locator(".chapter-card").count(), 0);
     assert.equal(await page.locator('.post-title a[href^="./study-"]').count(), 0);
-    const redis = page.locator(".post-row").filter({ has: page.locator('.post-title a[href="./redis-core-knowledge.html"]') });
+    const redis = page.locator('.post-title a[href="./redis-core-knowledge.html"]');
     assert.equal(await redis.count(), 1);
-    assert.equal(await redis.locator(".read-more").getAttribute("href"), "./redis-core-knowledge.html");
+    const readRedis = page.locator('.read-more[href="./redis-core-knowledge.html"]');
+    assert.equal(await readRedis.count(), 1);
     // 从大类进入 Redis，核对当前选项、文章列表与详情封面上的两级返回链接。
     await page.locator('.category-switch a[href="./category-redis.html"]').click();
     assert.equal(await page.locator('.category-switch [aria-current="page"]').getAttribute("href"), "./category-redis.html");
     assert.equal(await page.locator('.post-title a[href*="mysql"]').count(), 0);
-    await redis.locator(".read-more").click();
+    // 用同一篇文章依次验证仅在标签出现的词、仅在摘要出现的短语和全角标题。
+    const categorySearch = page.locator("input[data-category-search]");
+    const categoryLinks = page.locator(".category-content .post-title:visible, .related-interviews .interview-link:visible");
+    const beforeSearch = await categoryLinks.count();
+    for (const term of ["数据库", "哨兵故障转移", "ＲＥＤＩＳ核心技术知识点全集"]) {
+      // 目标文章应保持可见，搜索不应改为跳转到全站归档。
+      await categorySearch.fill(term);
+      assert(await redis.isVisible(), term);
+      assert.match(page.url(), /\/category-redis\.html/);
+    }
+    // 完整标题只匹配这篇文章，防止有命中时错误地保留所有不相关的结果。
+    assert.equal(await categoryLinks.count(), 1);
+    // 无匹配项时普通文章和面试直链都应隐藏，Escape 恢复完整列表并清除空提示。
+    const categoryEmpty = page.locator("[data-category-empty]");
+    await categorySearch.fill("本站分类中不存在的关键词");
+    assert.equal(await categoryLinks.count(), 0);
+    assert(await categoryEmpty.isVisible());
+    await categorySearch.press("Escape");
+    assert.equal(await categorySearch.inputValue(), "");
+    assert.equal(await categoryLinks.count(), beforeSearch);
+    assert(!(await categoryEmpty.isVisible()));
+    await readRedis.click();
     for (const id of ["database", "redis"]) {
       // 两级链接都应从正文直接返回相应列表，避免只能退到首页重新查找。
       assert.equal(await page.locator('.post-tags a[href="./category-' + id + '.html"]').count(), 1);
     }
-    // 从原笔记返回数据库，切换到尚无普通笔记的 MySQL 分类，确认读者仍可直接进入面试专题。
+    // 从原笔记返回数据库，切换到 MySQL，确认技术分类与面试总页的分组收录相同的文章。
     await page.locator('.post-tags a[href="./category-database.html"]').click({ timeout: 3000 });
     await page.locator('.category-switch a[href="./category-mysql.html"]').click({ timeout: 3000 });
     await page.waitForURL(/blog\/category-mysql\.html$/, { timeout: 3000 });
     assert.equal(await page.locator('.post-title a[href^="./study-"]').count(), 0);
     const mysql = page.locator('a[href="./category-interview.html#topic-mysql"]');
-    // 跳转前保留入口标注的数量，跳转后仅统计目标分组，其他技术方向不能补足缺失的 MySQL 文章。
-    const advertised = await mysql.locator("span").innerText({ timeout: 3000 });
+    // 数量由独立面试区展示。按文件地址比较完整清单，避免重复或跨方向链接只在数量上碰巧相同。
+    const related = page.locator(".related-interviews");
+    const advertised = (await related.locator(".category-count").innerText({ timeout: 3000 })).trim();
+    // 在浏览器中读取每个链接解析后的地址，以排序后的数组比较两页，保留重复项以便发现错误。
+    const articleURLs = links => {
+      const urls = [];
+      // 读取实际跳转目标，避免只比较同名标题而遗漏指向错误文件的链接。
+      for (const link of links) urls.push(link.href);
+      return urls.sort();
+    };
+    const directLinks = await related.locator(".interview-link").evaluateAll(articleURLs);
+    assert.equal(advertised, String(directLinks.length));
     await mysql.click({ timeout: 3000 });
     await page.waitForURL(/blog\/category-interview\.html#topic-mysql$/, { timeout: 3000 });
-    const mysqlPosts = await page.locator("#topic-mysql .post-title").count();
-    assert(mysqlPosts >= 19);
-    assert.equal(advertised, mysqlPosts + " 篇");
+    // 只取 MySQL 分组内的文章链接，顺序允许随页面编排变化。
+    const mysqlPosts = await page.locator("#topic-mysql .post-title a").evaluateAll(articleURLs);
+    assert(mysqlPosts.length >= 19);
+    assert.deepEqual(directLinks, mysqlPosts);
     // 先从 MySQL 返回页内目录，确保深层链接打开后可以直接切换到另一组题目。
     await page.locator('#topic-mysql a[href="#topics"]').click({ timeout: 3000 });
     await page.waitForURL(/category-interview\.html#topics$/, { timeout: 3000 });
@@ -145,6 +192,8 @@ assert.ok(expectedPosts >= 12 + 241);
     // 减少动态效果时首页仍随机选句，但不闪烁、不裁剪，也不会触发自动换句。
     await page.emulateMedia({ reducedMotion: "reduce" });
     await page.goto(new URL("index.html", root).href);
+    // 手机下目录改用两列，页脚仍随所有大类一起留在第二屏。
+    await checkDirectory(2);
     assert((await quote.textContent()).trim());
     // 静态模式下浏览器不应为寄语创建任何动画。
     assert.equal(await quote.evaluate(element => element.getAnimations().length), 0);
@@ -269,13 +318,35 @@ assert.ok(expectedPosts >= 12 + 241);
     // 所有层级的分类列表及暂未发布文章的分类也要适配窄屏。
     for (const id of ["frameworks", "ai", "agent", "kubernetes", "growth", "interview"]) {
       await page.goto(new URL("blog/category-" + id + ".html", root).href);
-      // 断点两侧都检查标签换行和页面宽度，防止长分类名称挤出视口。
-      for (const width of [320, 768, 1440]) {
+      // 断点两侧都检查真实位置及页面宽度，防止窄屏导航挤压内容或覆盖列表。
+      for (const width of [320, 768, 960, 961, 1440]) {
         await page.setViewportSize({ width, height: 800 });
-        assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), id + " " + width);
+        // 读取同一帧的栏位边界。960px 及以下导航应在列表上方，桌面导航应在列表左侧。
+        const layout = await page.evaluate(() => {
+          const rail = document.querySelector(".category-rail").getBoundingClientRect();
+          const content = document.querySelector(".category-content").getBoundingClientRect();
+          return { fits: document.documentElement.scrollWidth <= innerWidth, above: rail.bottom <= content.top, left: rail.right <= content.left };
+        });
+        assert(layout.fits && (width <= 960 ? layout.above : layout.left), id + " " + width);
       }
       assert.equal(await page.locator('.category-switch [aria-current="page"]').count(), 1);
     }
+    // 正常动画下从书签直接打开长目录的最后一项，首屏就应看到当前专题，不能先闪过开头几项。
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.goto(new URL("blog/category-github.html", root).href);
+    const menu = page.locator(".category-switch");
+    // 只用目录可视区作为边界，避免被左右按钮遮住的标签也通过检查。
+    assert(await menu.evaluate(nav => {
+      const current = nav.querySelector('[aria-current="page"]').getBoundingClientRect();
+      const bounds = nav.getBoundingClientRect();
+      return current.left >= bounds.left - 1 && current.right <= bounds.right + 1;
+    }), "首次显示时当前专题必须完整可见");
+    // 末端向后按钮禁用，向前翻动后应重新可用，触屏以外的用户也能浏览完整目录。
+    const next = page.locator('.category-rail button[aria-label="向后浏览专题"]');
+    assert(await next.isDisabled());
+    await page.locator('.category-rail button[aria-label="向前浏览专题"]').click({ timeout: 2000 });
+    // 等待原生滚动事件同步按钮状态，不依赖浏览器的平滑滚动时长。
+    await page.locator('.category-rail button[aria-label="向后浏览专题"]:enabled').waitFor({ timeout: 2000 });
     // 后台标签页的动画可能被冻结，使用减少动态效果模式验证无脚本的原生导航。
     const noScript = await browser.newContext({ javaScriptEnabled: false, reducedMotion: "reduce" });
     const staticPage = await noScript.newPage();
@@ -285,11 +356,16 @@ assert.ok(expectedPosts >= 12 + 241);
     assert.equal(await staticPage.locator(".cover-quote").innerText(), "把问题想清楚，把答案写下来。");
     // 没有脚本接管换图时隐藏开关，避免留下无法响应的操作。
     assert(!(await staticPage.locator(".scene-controls").isVisible()));
-    // 无脚本时直接从首页打开二级分类，并能切回所属的 AI 汇总页。
-    await staticPage.locator('.category-item[data-category="agent"]').click();
-    assert.equal(await staticPage.locator("h1").innerText(), "Agent");
+    // 无脚本时从首页经 AI 汇总页进入 Agent，专题切换依赖静态链接，搜索框应隐藏。
+    await staticPage.locator('.category-title[href="./blog/category-ai.html"]').click();
+    assert.equal((await staticPage.locator(".category-content h2").first().innerText()).trim(), "全部专题");
+    assert(!(await staticPage.locator("[data-category-search]").isVisible()));
+    await staticPage.locator('.category-switch a[href="./category-agent.html"]').click();
+    assert.equal((await staticPage.locator("h1").innerText()).trim(), "AI");
+    assert.equal((await staticPage.locator(".category-content h2").first().innerText()).trim(), "Agent");
+    // 原生导航也要能返回一级汇总页并从菜单继续进入归档。
     await staticPage.locator('.category-switch a[href="./category-ai.html"]').click();
-    assert.equal(await staticPage.locator("h1").innerText(), "AI");
+    assert.equal((await staticPage.locator("h1").innerText()).trim(), "AI");
     await staticPage.locator(".menu-button").press("Enter");
     await staticPage.locator(".site-nav a", { hasText: "全部文章" }).click({ timeout: 3000 });
     assert.equal(await staticPage.locator(".post-row:visible").count(), expectedPosts);

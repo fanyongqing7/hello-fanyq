@@ -138,6 +138,51 @@ test("普通文章不能指定面试方向，未知、空白和指向自身的�
   }
 });
 
+// 面试文章的归档目录只改变源文件位置，公开网址、附件及原有技术分类入口必须保持稳定。
+test("面试文章按方向归档，兼容原路径并拒绝方向冲突或重名", async () => {
+  const { dir, blog, file } = fixture();
+  const out = path.join(dir, "out");
+  const interview = path.join(blog, "growth/interview");
+  const original = path.join(interview, "post-a");
+  const grouped = path.join(interview, "jvm/post-a");
+  // 在独立夹具里保留原文的图片，先按旧目录发布一次作为对照。
+  try {
+    const manifest = path.join(blog, "categories.json");
+    const groups = readCategories(manifest);
+    groups.push({ id: "growth", name: "个人成长", children: [{ id: "interview", name: "面试" }] });
+    fs.writeFileSync(manifest, JSON.stringify(groups));
+    const article = fs.readFileSync(file, "utf8");
+    fs.writeFileSync(file, article.replace("-->", "topic: jvm\n-->"));
+    fs.mkdirSync(interview, { recursive: true });
+    fs.renameSync(path.dirname(file), original);
+    await buildBlog(dir, out);
+    const page = path.join(out, "blog/post-a.html");
+    const before = fs.readFileSync(page, "utf8");
+    // 将整篇文章移入方向目录，改用独立输出目录，防止旧附件掩盖新构建中的遗漏。
+    fs.mkdirSync(path.dirname(grouped), { recursive: true });
+    fs.renameSync(original, grouped);
+    const next = path.join(dir, "next");
+    await buildBlog(dir, next);
+    assert.equal(fs.readFileSync(path.join(next, "blog/post-a.html"), "utf8"), before);
+    assert.ok(fs.existsSync(path.join(next, "assets/articles/blog/post-a/images/a.png")));
+    assert.match(fs.readFileSync(path.join(next, "blog/category-interview.html"), "utf8"), /id="topic-jvm"[\s\S]*post-a\.html/);
+    // 输入中目录和正文信息不一致时，报出冲突文章，避免静默归到其他方向。
+    fs.writeFileSync(path.join(grouped, "index.html"), article.replace("-->", "topic: java-basics\n-->"));
+    await assert.rejects(buildBlog(dir, next), /topic.*post-a/);
+    // 只写方向文件夹也应能归档，综合区与技术方向之间仍须全站去重。
+    fs.writeFileSync(path.join(grouped, "index.html"), article);
+    await buildBlog(dir, next);
+    assert.match(fs.readFileSync(path.join(next, "blog/category-jvm.html"), "utf8"), /category-interview\.html#topic-jvm/);
+    const duplicate = path.join(interview, "general/post-a");
+    fs.mkdirSync(duplicate, { recursive: true });
+    fs.writeFileSync(path.join(duplicate, "index.html"), article, { flag: "wx" });
+    await assert.rejects(buildBlog(dir, next), /重复.*post-a/);
+  } finally {
+    // 仅清理本用例创建的临时站点。
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // 目录是正文归属的唯一来源。错误目录不能被静默跳过，地址冲突也不能靠写入顺序解决。
 test("拒绝未知或错放的分类、重名文章以及归档和分类页地址冲突", async () => {
   const { dir, blog } = fixture();
@@ -217,17 +262,31 @@ test("构建博客首页、文章、分类、标签、RSS 与 sitemap", async ()
     assert.ok(read("blog/post-a.html").includes("<title>第一篇 · Hello fanyq</title>"));
     assert.ok(read("404.html").includes("<title>页面未找到 · Hello fanyq</title>"));
     assert.ok(read("feed.xml").includes("<title>Hello fanyq</title>"));
-    // 菜单统计只包含公开文章，首页分类区的入口只展示名称，空专题也不附加数量或状态。
-    assert.match(home, /1 篇文章 · 1 个一级分类 · 2 个二级分类/);
+    // 侧栏保留搜索和站内导航，不显示文章与分类总数，订阅链接仍可从页脚访问。
+    const menu = home.match(/<nav id="site-menu"[\s\S]*?<\/nav>/)[0];
+    assert.match(menu, /class="menu-search"/);
+    assert.doesNotMatch(menu, /篇文章|个一级分类|个二级分类|feed\.xml|订阅 RSS/);
+    assert.match(home, /<footer\b[\s\S]*?href="\.\/feed\.xml">RSS<\/a>/);
+    // 首页分类区的入口只展示名称，空专题也不附加数量或状态。
     const directory = home.match(/<section id="categories"[\s\S]*?<\/main>/)[0];
     assert.match(directory, /href="\.\/blog\/index\.html">全部文章 →<\/a>/);
     assert.doesNotMatch(directory, /class="category-count"|<small>|待更新/);
     assert.match(home, /class="category-card"[^>]*data-category="java"/);
     assert.match(home, /class="category-title"[^>]*href="\.\/blog\/category-java\.html"/);
-    assert.match(home, /class="category-item"[^>]*data-category="java-basics"[^>]*href="\.\/blog\/category-java-basics\.html"/);
-    assert.match(home, /class="category-item"[^>]*data-category="jvm"[^>]*href="\.\/blog\/category-jvm\.html"/);
-    // 即使当前专题为空，也可切换到同一一级主题下有文章的专题。
+    // 首页只生成一级入口，二级链接不能以隐藏元素或弹窗的形式留在页面中。
+    assert.doesNotMatch(home, /class="category-item"|category-(?:java-basics|jvm)\.html|<dialog/);
+    const group = read("blog/category-java.html");
+    assert.match(group, /class="category-rail"[\s\S]*?href="\.\/category-java-basics\.html"[\s\S]*?href="\.\/category-jvm\.html"/);
+    // 侧栏和当前专题分开标记，标题、选中项和本地查询框均须可定位。
+    const topic = read("blog/category-java-basics.html");
+    assert.match(topic, /<h1>Java<\/h1>/);
+    assert.match(topic, /class="category-content"[\s\S]*?<h2>语言基础<\/h2>/);
+    assert.match(topic, /href="\.\/category-java-basics\.html" aria-current="page"/);
+    assert.match(topic, /data-category-search/);
+    assert.doesNotMatch(topic, /class="related-interviews"/);
+    // 空专题不提供无效搜索入口，仍可切换到同组有文章的专题。
     const empty = read("blog/category-jvm.html");
+    assert.doesNotMatch(empty, /data-category-search|class="related-interviews"/);
     assert.match(empty, /这个分类还没有文章/);
     assert.match(empty, /href="\.\/category-java-basics\.html"/);
     assert.doesNotMatch(empty, /第一篇|post-a\.html|草稿|post-b\.html/);
@@ -319,7 +378,8 @@ test("封面和菜单不占用正文目录锚点，摘要列表兼容空数据",
     fs.writeFileSync(file, source.replace("-->", "draft: true\n-->"));
     await buildBlog(dir, out);
     const home = fs.readFileSync(path.join(out, "index.html"), "utf8");
-    assert.match(home, /0 篇文章 · 1 个一级分类 · 2 个二级分类/);
+    // 站点还没有公开文章时，侧栏也不应出现零篇统计或订阅入口。
+    assert.doesNotMatch(home, /0 篇文章|个一级分类|个二级分类|订阅 RSS/);
     assert.doesNotMatch(home, /java-guide|知识库|data-post-row/);
     assert.match(fs.readFileSync(path.join(out, "blog/category-java.html"), "utf8"), /这个分类还没有文章/);
   } finally {

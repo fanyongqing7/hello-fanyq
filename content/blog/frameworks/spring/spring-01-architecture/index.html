@@ -1,0 +1,81 @@
+<!--
+title: Spring 01｜Spring、MVC 与 Boot 的职责边界
+date: 2026-12-23
+summary: 把同一个订单报价服务接到 HTTP 接口和夜间批处理，区分容器装配、请求分派与启动配置。用两个容器验证单例的范围，沿 refresh 和 getBean 解释八种设计模式各自解决的问题。
+tags: [Java, Spring, Spring MVC, Spring Boot, 设计模式]
+-->
+<p><a href="./spring-00-guide.html">Spring 复习地图</a> · 第 01 / 12 篇</p>
+<p>订单页面能查到应付金额。财务希望夜里批量复算，直接读取已归档的订单。面试官问，“把 Controller 删掉，报价功能还能用吗？如果连 Spring Boot 也去掉呢？”</p>
+<blockquote><p><strong>30 秒回答</strong>　Spring Framework 提供管理对象的容器，也提供 AOP、事务等能力。Spring MVC 是其中处理 Servlet 请求的 Web 框架。Spring Boot 帮应用启动、读取外部配置并按条件提供默认组件。只要报价服务通过构造器接收运费规则，批处理就可以直接调用服务。去掉 Boot 时要补上它原来负责的装配，纯计算甚至可以手动组装后测试。</p></blockquote>
+
+<h2 id="layers">从一笔订单分开看启动和调用</h2>
+<p>设商品合计 3000 分，运费 500 分，<code>Checkout.total</code> 返回 3500 分。问“谁调了谁”时，先约定观察哪个时刻。应用启动时就可能确定运费规则，等用户下单时，业务方法只需读已有依赖。</p>
+<a href="./images/paths.svg" target="_blank" rel="noopener"><img src="./images/paths.svg" alt="启动时由 Boot 准备环境，Spring 容器装配报价服务和运费规则。运行时，HTTP 请求经 MVC、批处理经任务入口，最终都调用报价服务。"></a>
+<table>
+<thead><tr><th>要解决的问题</th><th>负责的组件</th><th>去掉这一层会怎样</th></tr></thead>
+<tbody>
+<tr><td>谁创建 Checkout，运费规则由谁提供？</td><td>Spring IoC 容器可读取配置、解析依赖、安排初始化和关闭</td><td>可在 main 中手动构造对象，资源释放与拦截逻辑也要自行安排</td></tr>
+<tr><td>谁把 HTTP 请求参数传给报价接口？</td><td>Servlet 容器把请求交给 MVC 的 DispatcherServlet，由映射器找处理器，再选适配器执行</td><td>批处理仍能调用报价逻辑，原来的 HTTP 入口需要替代实现</td></tr>
+<tr><td>谁把 Web 应用所需的多个组件装起来？</td><td>Boot 的启动流程创建上下文，自动配置根据类路径、已有 Bean 和配置属性决定默认项</td><td>仍可用 Framework 的 Java 配置启用 MVC，手工注册 Servlet 并部署到合适的容器</td></tr>
+</tbody>
+</table>
+<p>这也解释了两个容易混淆的“容器”。Tomcat 等 Servlet 容器管理请求分派和 Servlet 的生命周期。Spring 容器管理 Bean 及依赖。即使 Web 服务器嵌入同一个 Java 进程，二者负责的对象仍然不同。Spring Boot 也能运行根本不提供 HTTP 接口的命令行任务。</p>
+
+<h2 id="modules">打开订单工程，按问题找模块</h2>
+<ul>
+<li><strong>为什么扫描到的类能成为一个服务？</strong> <code>spring-core</code> 提供资源访问和类型信息等基础工具，<code>spring-beans</code> 提供定义、工厂和依赖解析，<code>spring-context</code> 在此基础上组织配置解析、上下文刷新与事件。下一篇会实际跟进<a href="./spring-02-ioc.html#source">库存依赖的选择过程</a>。</li>
+<li><strong>为什么服务方法抛出异常，写入可能被撤销？</strong> 常规代理模式下，<code>spring-aop</code> 提供代理与拦截器链，<code>spring-tx</code> 提供事务抽象及拦截逻辑。使用 JDBC 时，<code>spring-jdbc</code> 提供连接访问、JdbcTemplate 和相应的事务管理器。是否撤销还要看<a href="./spring-07-rollback.html#rollback-only">异常与回滚规则</a>。</li>
+<li><strong>为什么请求还没到报价方法就返回 400？</strong> <code>spring-web</code> 提供消息转换等共用能力，<code>spring-webmvc</code> 负责 Servlet 栈的分派和控制器调用。可对照<a href="./spring-08-mvc.html#errors">两次 400 的不同位置</a>。</li>
+</ul>
+<p>Boot Starter 帮你引入一组相关依赖。具体配置是否生效，还要看<a href="./spring-10-autoconfiguration.html">自动配置的匹配条件</a>。看到依赖树上有某个 jar，只能先确认该模块在相应的类路径中。</p>
+
+<h2 id="wiring">从手动组装到 IoC，究竟转交了什么？</h2>
+<p>最初的报价服务在 <code>total</code> 内部创建固定运费规则。引入免邮测试后，测试只能沿原来的创建路径走。先做一个小改动，把运费作为构造参数，让调用方提供。现在测试能给 0，常规订单给 500。这一步已经实现依赖注入。</p>
+<pre><code>// 两个测试分别提供收费和免邮的规则，报价方法不读取全局环境。
+Checkout standard = new Checkout(new Shipping(500));
+Checkout free = new Checkout(new Shipping(0));</code></pre>
+<p>接下来增加发票服务、库存接口和共用的数据库连接池。初始化先后、共享范围和关闭顺序逐渐分散到多个入口。可以在程序入口写一个装配方法，也可以让 Spring 根据 <a href="https://docs.spring.io/spring-framework/reference/6.2/core/beans/basics.html">配置元数据</a>统一管理对象。业务代码保留“需要运费规则”这个依赖，把“规则由谁创建、用多久”交给装配方。</p>
+<p>容器无法自动修复业务耦合。如果报价代码直接判断某家物流商的错误码，即使换成构造器注入，迁移物流商仍要修改报价逻辑。可以将错误码翻译放到物流适配层，向报价服务暴露稳定的业务结果。反过来，每笔订单的金额和地址由请求或数据库提供，通常适合普通值对象，没必要逐笔注册成 Bean。</p>
+
+<h2 id="source">从 register、refresh 走到 getBean</h2>
+<p>在 Spring Framework 6.2.15 打开 <a href="https://github.com/spring-projects/spring-framework/blob/v6.2.15/spring-context/src/main/java/org/springframework/context/annotation/AnnotationConfigApplicationContext.java#L90-L94">AnnotationConfigApplicationContext 的类参数构造器</a>，再点进 <a href="https://github.com/spring-projects/spring-framework/blob/v6.2.15/spring-context/src/main/java/org/springframework/context/support/AbstractApplicationContext.java#L587-L635">AbstractApplicationContext.refresh</a>。带着一个具体问题跟踪，调用 <code>getBean("checkout")</code> 之前，服务可能已经构造好了吗？</p>
+<ol>
+<li><strong>登记入口。</strong>构造器把传入的 Orders 配置类交给 register。此时可以知道该从哪里读取配置，具体的工厂方法还要经过配置解析。</li>
+<li><strong>准备工厂。</strong>refresh 调用工厂后处理器。配置类处理器读取 <code>@Bean</code> 方法，为 shipping、checkout 等登记定义。随后注册能参与实例处理的 BeanPostProcessor。</li>
+<li><strong>创建常规单例。</strong>在 finishBeanFactoryInitialization 阶段，工厂会预实例化剩余非懒加载单例。创建 checkout 需要 Shipping，容器解析工厂方法的入参并把找到的实例传入。</li>
+<li><strong>获取与使用。</strong>查看 <a href="https://github.com/spring-projects/spring-framework/blob/v6.2.15/spring-beans/src/main/java/org/springframework/beans/factory/support/AbstractBeanFactory.java#L242-L261">AbstractBeanFactory.doGetBean</a> 开头的共享实例查找。本例服务已经存在，这次查询直接复用它。随后调用 total 才开始计算金额。</li>
+</ol>
+<p>这条路径只覆盖一个普通的非懒加载单例。把 checkout 设为懒加载且没有其他组件急着使用它，构造时刻就可以推迟。要判断启动慢在哪里，分别记录配置解析、单例创建和第一笔订单的耗时，避免把首个请求触发的初始化开销归给金额计算。</p>
+
+<h2 id="experiment">同一份配置创建两个容器，会得到几个 Checkout？</h2>
+<p>先按<a href="./spring-00-guide.html#lab">实验准备</a>准备依赖，下载 <a href="./files/OrderWiring.java" download="OrderWiring.java">OrderWiring.java</a> 到同一目录。两个独立上下文分别读取 Orders 配置。工厂方法写了 <code>@Bean({"checkout", "cashier"})</code>。先猜第一个上下文按两个名称查询的结果，再猜两个上下文按同一个名称查询的结果。</p>
+<pre><code>java -cp "lib/*" OrderWiring.java</code></pre>
+<pre><code>amount=3500, aliasSame=true, crossSame=false</code></pre>
+<p>程序先断言手动组装和容器组装都得到 3500 分，再用 <code>==</code> 比较引用。cashier 是 checkout 的别名，解析到同一个定义。第二个上下文拥有自己的工厂，工厂方法又创建了一个服务。附件用 record 表示报价对象，即使两个对象内容相等，也可以通过引用判断区分它们。</p>
+<p><strong>变式</strong>　把第二次查询换成 <code>first.getBean("checkout")</code>，跨容器断言应当失败。再想一步，如果两个上下文的工厂方法都返回同一个静态字段，引用可能相同。单例作用域限定各自容器如何复用对象，并不限制工厂方法从哪里取得它。</p>
+
+<h2 id="patterns">设计模式题，先说哪个变化被隔离了</h2>
+<table>
+<thead><tr><th>模式</th><th>源码入口</th><th>对订单项目有什么用</th></tr></thead>
+<tbody>
+<tr><td>工厂</td><td>BeanFactory.getBean</td><td>调用方只向容器请求对象，创建可由构造器或工厂方法完成</td></tr>
+<tr><td>单例作用域</td><td>DefaultSingletonBeanRegistry</td><td>同一容器内按规范 Bean 名复用，类本身仍可被普通 Java 代码实例化</td></tr>
+<tr><td>模板方法</td><td>AbstractApplicationContext.refresh</td><td>通用的刷新顺序固定，子类可以在 onRefresh 加入特定环境的工作</td></tr>
+<tr><td>策略</td><td>PlatformTransactionManager</td><td>统一表达事务边界，具体事务管理器按资源类型选择</td></tr>
+<tr><td>适配器</td><td>HandlerAdapter</td><td>让分派器通过统一入口调用不同形式的处理器</td></tr>
+<tr><td>代理</td><td>JdkDynamicAopProxy</td><td>为经过代理的下单方法添加事务等行为</td></tr>
+<tr><td>责任链</td><td>ReflectiveMethodInvocation.proceed</td><td>多个拦截器依次决定是否继续，例如校验失败时提前终止</td></tr>
+<tr><td>观察者</td><td>ApplicationEventPublisher</td><td>订单服务发布事件，监听器接收，新增统计逻辑不必修改发布者</td></tr>
+</tbody>
+</table>
+<p>面试官追问“发布事件能保证积分一定到账吗”，需要补上失败条件。默认事件广播通常在当前线程执行，监听器异常可能影响发布者。即便切换成异步，进程退出也可能丢失任务。若积分必须可恢复，需在订单提交时持久化待处理记录，并让消费者能识别重复事件。</p>
+
+<h2 id="quiz">递进追问 · 把每个组件单独拿掉一次</h2>
+<details><summary>追问 1 · 报价测试要不要启动整个 Boot 应用？</summary><p>验证金额计算时用普通构造器即可。要验证容器是否选中正确运费 Bean，再用最小上下文测试。要验证请求体解析和响应状态，才需要 MVC 层测试。三者覆盖的失败原因不同。</p></details>
+<details><summary>追问 2 · 把 new 全部换成 getBean，解耦了吗？</summary><p>调用方仍须知道查找时机、类型或名称，还多了对容器的依赖。固定依赖用参数公开，容器查找可以留在应用入口，动态选择可把候选按业务键组织后注入。</p></details>
+<details><summary>追问 3 · 一个类可以有两个单例 Bean 吗？</summary><p>可以。声明两个工厂方法，各自创建同类型对象并登记为不同定义，就有两个单例。实验中两个名称属于同一定义，因此结果不同。继续对照<a href="./study-150-spring.html#q-880">容器单例和静态单例</a>。</p></details>
+<details><summary>追问 4 · 只依赖 spring-context 就能让任意方法自动获得事务吗？</summary><p>还需要相应事务基础设施、匹配的事务管理器和正确的调用路径。默认代理模式下，调用要进入目标方法对应的事务代理。手工创建的服务仍能算金额，却不会凭空获得容器的事务增强。</p></details>
+<details><summary>追问 5 · 如果 HTTP 报价和夜间复算不一致，先查哪里？</summary><p>先固定商品金额、下单时间和运费规则版本，核对两条路径选到的 Bean 与配置来源。若批处理使用今天的运费计算昨天的订单，容器装配完全正确也会算错。历史复算可能需要持久化当时的规则版本或金额快照。</p></details>
+<details><summary>追问 6 · 面试官只给半分钟，怎样组织设计模式答案？</summary><p>选一个实际变更。比如新增一种处理器时，DispatcherServlet 通过支持该类型的 HandlerAdapter 调用，核心分派流程可以保持不变。再对照<a href="./study-150-spring.html#q-882">模板方法与适配器</a>和<a href="./study-145-spring.html#q-848">Spring 的核心职责</a>，说明哪个环节由框架固定，哪个环节由应用扩展。</p></details>
+<hr>
+<p><a href="./spring-00-guide.html">← Spring 复习地图</a> · <a href="./spring-02-ioc.html">02 IoC 与 DI →</a></p>

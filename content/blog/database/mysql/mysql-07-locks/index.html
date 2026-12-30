@@ -1,0 +1,115 @@
+<!--
+title: MySQL 07｜行锁、间隙锁与死锁，查不到的仓位为什么插不进去？
+date: 2026-12-23
+summary: 按索引路径推导主键命中、缺失、范围和普通索引查找时的加锁范围。用两个连接复现插入等待和死锁，对照锁视图区分 1205 与 1213。
+tags: [MySQL, InnoDB, 间隙锁, 死锁]
+-->
+
+<p><a href="./mysql-00-guide.html">复习地图</a> · 第 07 / 15 篇</p>
+<blockquote><p><strong>30 秒回答</strong>　InnoDB 的记录锁加在索引记录上。推导锁范围要知道事务是否还在、隔离级别、语句是普通读还是锁定读，以及实际扫描了哪段索引。RR 下完整唯一键等值命中一般只锁那条记录，查不存在的值却可能锁住整个间隙。排障要找谁在等、谁持有锁、锁在哪个索引上。</p></blockquote>
+
+<h2 id="levels">两个事务都拿到了排他意向锁，为什么还能并行？</h2>
+<p>假设 A 和 B 各要更新一个仓位。它们先在表级取得 IX，表示准备在更细粒度上加排他锁。两把 IX 可以共存。直到双方要在<strong>同一条索引记录</strong>上取得不兼容的锁时，才需要等待。意向锁让整表加锁请求能快速判断表中是否有冲突，无需逐行检查。</p>
+<table>
+<thead><tr><th>表级请求与已持有锁</th><th>IS</th><th>IX</th><th>S</th><th>X</th></tr></thead>
+<tbody>
+<tr><td>IS 意向共享</td><td>兼容</td><td>兼容</td><td>兼容</td><td>冲突</td></tr>
+<tr><td>IX 意向排他</td><td>兼容</td><td>兼容</td><td>冲突</td><td>冲突</td></tr>
+<tr><td>S 共享</td><td>兼容</td><td>冲突</td><td>兼容</td><td>冲突</td></tr>
+<tr><td>X 排他</td><td>冲突</td><td>冲突</td><td>冲突</td><td>冲突</td></tr>
+</tbody>
+</table>
+<p>同一行的记录锁也遵循 S 与 S 兼容、X 与 S 或 X 冲突。显式事务里的 <code>FOR SHARE</code> 适合保护已读数据免遭修改，<code>FOR UPDATE</code> 适合接下来要写的场景。两个读者先拿 S 再各自升级 X，可能互相等待。默认 RC、RR 的普通一致性读通常直接读可见版本，不必等行上的 X 锁。</p>
+<ul>
+<li><strong>全局读锁</strong>影响整个实例的写入和表结构变更。做一致性备份时要评估阻塞成本，纯 InnoDB 的逻辑备份可以评估一致快照方案。</li>
+<li><strong>元数据锁 MDL</strong>由 Server 层协调对象定义的访问。长事务即使只查了一次表，也可能把相关 MDL 留到事务结束，导致改表排队。查 <code>performance_schema.metadata_locks</code> 区分等待者与持有者。</li>
+<li><strong>AUTO-INC</strong>用于协调自增号分配。传统模式可把表级自增锁持有到语句结束。MySQL 8.4 默认交错模式 <code>innodb_autoinc_lock_mode=2</code>，插入不使用这种表级自增锁，并发分配和回滚都可能留下跳号。</li>
+<li><strong>乐观与悲观</strong>是应用处理冲突的两种策略。版本条件更新用于事后发现冲突，先执行锁定读则提前限制竞争。乐观更新执行时仍会使用数据库锁。</li>
+</ul>
+
+<h2 id="intervals">把锁画在索引轴上</h2>
+<p>沿用<a href="./mysql-05-transactions.html#experiment">库存练习表</a>。主键 <code>slot_id</code> 只有 10、20、30。先把索引从小到大画出来，再在 20 附近标注。</p>
+<pre><code>                 10          20          30
+记录锁                        ●               {20}
+间隙锁             ○──────────○               (10, 20)
+临键锁             ○──────────●               (10, 20]</code></pre>
+<p>记录锁保护键 20。间隙锁（Gap Lock）限制其他事务向相邻键之间插入，单纯的间隙锁不阻止修改端点 20 本身。临键锁（Next-Key Lock）把记录和它前面的间隙一起保护。最大键后仍有 <code>(30, +∞)</code>，锁视图中可能出现 <code>supremum pseudo-record</code>。</p>
+<p>两个事务可以同时持有同一空隙上的纯间隙锁。插入前申请的<strong>插入意向锁</strong>会与覆盖插入位置的间隙保护冲突。若没有这种保护，分别插入 12 和 18 的两个事务通常不必互等。插入意向锁作用于索引间隙，和表级 IX 用途不同。</p>
+
+<h2 id="matrix">按访问路径推导加锁范围</h2>
+<p>以下假设显式事务、InnoDB、<code>SELECT … FOR UPDATE</code>，且执行计划确实使用所述索引。仓位 10、20 属于仓库 1，仓位 30 属于仓库 2。普通索引实际按 <code>(warehouse_id, slot_id)</code> 排序，重复键靠主键区分。</p>
+<table>
+<thead><tr><th>实际访问</th><th>RR 下的典型保护范围</th><th>为什么</th></tr></thead>
+<tbody>
+<tr><td>主键等值命中 20</td><td>主键 20 的 X 记录锁。</td><td>唯一值已找到，不需要防止另一条 20 出现。</td></tr>
+<tr><td>完整非空唯一二级键等值命中</td><td>对应二级记录和聚簇记录的排他保护。</td><td>锁定二级索引时还须保护实际数据行。只给复合唯一键的一部分或匹配可重复的 NULL 时不能套用。</td></tr>
+<tr><td>主键等值找 15，未命中</td><td>保护 10 与 20 之间的空隙。</td><td>其他事务插入 16 也可能受阻，保护边界来自相邻键。</td></tr>
+<tr><td>主键范围 <code>slot_id &gt; 10</code></td><td>保护 20、30 及沿途的间隙，包括最大键后的插入位置。</td><td>需要防止后来插入的新键也满足条件。</td></tr>
+<tr><td>普通索引等值 <code>warehouse_id = 1</code></td><td>保护匹配的二级索引记录与有关间隙，包含该组末尾到下一组前的间隙。还会锁定相应聚簇记录。</td><td>允许多个仓位属于同一仓库，必须扫描整组。</td></tr>
+<tr><td>普通索引范围 <code>warehouse_id &gt;= 2</code></td><td>从扫描起点到索引尾部涉及的记录、间隙及相应聚簇记录。</td><td>锁定范围受索引顺序和实际停止位置影响。带上界的扫描还要看如何判断越界。</td></tr>
+<tr><td>无合适索引，按 <code>qty</code> 全表扫描</td><td>可能锁住大量聚簇记录和间隙，波及许多无关请求。</td><td>结果只有一行，不代表只扫描一行。此时仍需区分大量行锁和真正的表锁。</td></tr>
+</tbody>
+</table>
+<p><strong>改成 RC 会变什么？</strong>普通搜索和索引扫描通常只锁记录，外键检查和重复键检查仍可能需要间隙锁。更新或删除时对不匹配行的记录锁通常会在条件判断后释放。写者竞争同一条记录依然会等待，切换 RC 也不能消除死锁。</p>
+<p>查小表时优化器可能直接扫全表。先用 <code>EXPLAIN</code> 核实访问路径，再用锁视图核对。还要考虑更新二级索引值、唯一性检查和外键检查引入的额外锁。只根据 WHERE 文本画出精确边界并不可靠。</p>
+
+<h2 id="experiment">双会话实验 · 查不到 15，为什么插不进 16？</h2>
+<p>仅在隔离练习库，按<a href="./mysql-05-transactions.html#experiment">第 05 篇</a>准备好主键 10、20、30。用两个新的独立连接 A、B 进入同一个库。以下超时只改练习连接，实验结束后断开两条连接。若遇非预期错误，先让两边都执行 <code>ROLLBACK</code>。</p>
+<pre><code>-- A 用 RR 锁定一个不存在的主键。预期返回空集，事务保持开启。
+SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+START TRANSACTION;
+SELECT * FROM review_stock WHERE slot_id = 15 FOR UPDATE;</code></pre>
+<pre><code>-- B 限制行锁等待时间。显式开事务，确保插入即使成功也可撤销。
+SET SESSION innodb_lock_wait_timeout = 10;
+START TRANSACTION;
+-- 16 落在同一个间隙。让该语句等待，立即切回 A 观察。
+INSERT INTO review_stock VALUES (16, 1, 1);</code></pre>
+<p>提前在 A 准备下面的只读查询。需要相应的 Performance Schema 读权限。A 的锁通常显示为 <code>X,GAP</code>，右端记录为 20，B 等待的锁模式包含 <code>INSERT_INTENTION</code>。若记录页不在缓冲池，<code>LOCK_DATA</code> 可能为空。等待已结束时连接查询可能返回空集。</p>
+<pre><code>-- 在 A 中只查看本练习表的等待关系。按引擎和锁 ID 关联，保留请求方与阻塞方。
+SELECT w.REQUESTING_ENGINE_TRANSACTION_ID AS waiting_trx,
+       w.BLOCKING_ENGINE_TRANSACTION_ID AS holding_trx,
+       r.INDEX_NAME, r.LOCK_MODE AS requested, b.LOCK_MODE AS held,
+       b.LOCK_DATA AS boundary_key
+FROM performance_schema.data_lock_waits AS w
+JOIN performance_schema.data_locks AS r
+  ON r.ENGINE = w.ENGINE AND r.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID
+JOIN performance_schema.data_locks AS b
+  ON b.ENGINE = w.ENGINE AND b.ENGINE_LOCK_ID = w.BLOCKING_ENGINE_LOCK_ID
+WHERE r.OBJECT_SCHEMA = DATABASE() AND r.OBJECT_NAME = 'review_stock';</code></pre>
+<p>让 B 等到错误 <code>1205</code>，随后在 B、A 各执行一次 <code>ROLLBACK</code>。如果 A 提前结束事务导致 B 插入成功，也必须回滚 B。第二轮只把 A 的隔离级别改为 <code>READ COMMITTED</code>，B 的插入应能立即成功。再次分别回滚，确认只有原来的三个主键。</p>
+
+<h2 id="deadlock">死锁实验 · 把单向等待变成环</h2>
+<p>死锁需要互斥、持有并等待、资源不能由竞争者直接抢走、循环等待。上一轮只有 B 等 A。现在用相反顺序锁住两个仓位，观察 A 等 B、B 又等 A 的瞬间。请确认两边上轮事务都已结束，再各自执行以下准备语句。</p>
+<pre><code>-- A 和 B 各执行一次。确认检测已打开，只为当前连接设置有限等待时间。
+SELECT @@global.innodb_deadlock_detect;
+SET SESSION innodb_lock_wait_timeout = 15;
+START TRANSACTION;</code></pre>
+<p>将下列四行分别发往对应连接。第 3 步会阻塞，立即切到 B 执行第 4 步。</p>
+<pre><code>-- 1. A 先持有 10。
+SELECT * FROM review_stock WHERE slot_id = 10 FOR UPDATE;
+-- 2. B 先持有 20。
+SELECT * FROM review_stock WHERE slot_id = 20 FOR UPDATE;
+-- 3. A 试图再取得 B 持有的 20，进入等待。
+SELECT * FROM review_stock WHERE slot_id = 20 FOR UPDATE;
+-- 4. B 试图再取得 A 持有的 10，闭合等待环。
+SELECT * FROM review_stock WHERE slot_id = 10 FOR UPDATE;</code></pre>
+<p>默认开启死锁检测时，通常一方报 <code>1213</code>，另一方继续。InnoDB 倾向于撤销修改较少的事务，不能预先认定最后发 SQL 的一方必输。如果检测关闭或切换窗口太慢，可能只看到等待超时。两边都执行 <code>ROLLBACK</code>，解除剩余锁。</p>
+<table>
+<thead><tr><th>错误</th><th>默认数据库行为</th><th>应用怎么恢复</th></tr></thead>
+<tbody>
+<tr><td>1213 死锁</td><td>选中一个事务，整笔回滚以打破环。</td><td>在原事务外开启新事务，重新读数并重做整笔业务。限制次数，加入随机退避，使用相同的幂等键。</td></tr>
+<tr><td>1205 行锁等待超时</td><td>默认只撤销等待的语句。启用 <code>innodb_rollback_on_timeout</code> 时范围不同。</td><td>若业务要求整笔原子性，显式结束并回滚旧事务，确认先前步骤不会被误提交，再决定是否重试。</td></tr>
+</tbody>
+</table>
+<p>当前等待可查 <code>data_lock_waits</code>。死锁解除后，改查 <code>SHOW ENGINE INNODB STATUS</code> 中最近的 <code>LATEST DETECTED DEADLOCK</code>。依次找每个事务执行的语句、持有的索引记录和请求中的锁，画出等待环，再通过请求链路核对之前的加锁顺序。排查记录须脱敏。</p>
+<p>把实验中的两条路径都改成先锁 10 再锁 20，后一方会在第一步等待，等前者释放后再继续。这个改法打破了本例的循环等待。业务上还应缩小扫描范围，缩短持锁时间，并为其他冲突保留有界重试。</p>
+
+<h2 id="quiz">口述练习 · 哪个条件改变了结论？</h2>
+<details><summary>只把第一次查询从 15 改为已存在的主键 20，插入 16 还会等待吗？</summary><p>没有其他冲突的前提下，完整唯一键等值命中只需锁 20 这条记录，16 位于前方间隙，应可插入。实验中仍要回滚新增记录。</p></details>
+<details><summary>任务领取时希望遇到锁直接跳过，可以把这个策略用于盘点库存吗？</summary><p><code>SKIP LOCKED</code> 可以让多个工作线程各取可用任务，但会漏掉锁住的行，不能把结果当作完整盘点。<code>NOWAIT</code> 在行锁冲突时直接报错，适合希望调用方决定是否稍后重试的场景。两者只针对行锁。</p></details>
+<details><summary>一条语句只更新一行，为什么也可能死锁？</summary><p>一次写入可能要锁聚簇记录、多条二级索引记录，还可能检查唯一键或外键。比较各事务取得这些资源的顺序，不能靠受影响行数排除死锁。</p></details>
+<details><summary>普通查询没有行锁，为什么 ALTER TABLE 仍卡住？</summary><p>检查是否有未结束的事务持有相关表的 MDL，再看等待的元数据锁类型。仅从 InnoDB 的行锁等待表找不到完整的改表阻塞链。</p></details>
+<p>延伸练习 · <a href="./study-102-mysql.html#q-657">意向锁与记录锁</a> · <a href="./study-232-mysql.html#q-1407">更新一条订单却影响整表</a></p>
+<p>MySQL 8.4 手册 · <a href="https://dev.mysql.com/doc/refman/8.4/en/innodb-locking.html">锁类型</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/innodb-locks-set.html">语句加锁规则</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/innodb-locking-reads.html">锁定读</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/innodb-error-handling.html">错误与回滚</a> · <a href="https://dev.mysql.com/doc/refman/8.4/en/innodb-deadlocks-handling.html">死锁处理</a></p>
+<hr>
+<p><a href="./mysql-06-mvcc.html">← 06 MVCC</a> · <a href="./mysql-00-guide.html">复习地图</a> · <a href="./mysql-08-logs.html">08 日志 →</a></p>

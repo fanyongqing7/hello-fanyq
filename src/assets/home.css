@@ -1,0 +1,101 @@
+/* 仅首页使用图鉴的纸面配色。目录与页脚共用宽度和高度预算，首屏仍由原插画占满。 */
+:root{--ink:#203650;--muted:#61728a;--accent:#2769ab;--line:#dde6ee;--width:min(1336px,88vw);--head:clamp(84px,16.3svh,170px);--foot:clamp(54px,8.6svh,88px)}
+:root[data-theme=dark]{--ink:#eef4ff;--line:#30425a;--page:#162135;--bg:#152033;--accent:#86bffd;--muted:#a7b9cf}
+html{scroll-snap-type:y proximity}
+.cover-home,#categories{scroll-snap-align:start;scroll-snap-stop:always}
+#main,.site-footer{width:var(--width);max-width:none;background:transparent;padding:0;box-shadow:none}
+#categories{display:grid;grid-template-rows:var(--head) 1fr;min-height:calc(max(100svh,320px) - var(--foot))}
+
+/* 彩带与纸纹只在两侧显现，中央保持清晰。复用底层装饰容器，不遮挡可点击的插画。 */
+.page-ribbons{display:block;position:fixed;inset:0;z-index:-1;pointer-events:none;background:none;opacity:1}
+.page-ribbons::before,.page-ribbons::after{content:"";position:absolute;inset:0;width:100%;height:100%;animation:none}
+.page-ribbons::before{background:url("ribbon.svg") 79% 88%/2000px 25% no-repeat,url("ribbon.svg") 27% 10%/2200px 21% no-repeat;opacity:.33;mask-image:linear-gradient(90deg,#000,transparent 17%,transparent 83%,#000)}
+.page-ribbons::after{background:url("paper.svg") repeat;opacity:.34;mask-image:linear-gradient(90deg,#000,transparent 26%,transparent 74%,#000)}
+/* 仅宽屏且允许动态效果时缓慢移动两条色带，窄屏和静态阅读偏好下保留初始构图。 */
+@media(min-width:961px) and (prefers-reduced-motion:no-preference){
+  .page-ribbons::before{animation:home-ribbons 30s ease-in-out infinite alternate}
+  @keyframes home-ribbons{to{background-position:69% 83%,37% 15%}}
+}
+
+/* 目录标题使用图集中的纸飞机与手绘笔触。归档独立定位，为右侧主题开关留出空间。 */
+.category-heading{position:relative;justify-content:center;margin:0}
+.category-heading h2{position:relative;display:flex;align-items:center;justify-content:center;font:800 clamp(29px,4.45svh,44px)/1.25 "Songti SC","Noto Serif SC",serif;letter-spacing:.1em;padding-left:.1em}
+.category-heading h2::before,.category-heading h2::after{content:"";position:absolute;width:1.25em;height:1.25em;background:url("categories.webp") 100% 50%/300% 300%;left:-1.75em;transform:rotate(-10deg)}
+.category-heading h2::after{left:auto;right:-1.75em;transform:scaleX(-1) rotate(-10deg)}
+.category-heading h2 svg{position:absolute;top:100%;width:84%;height:12px;stroke:none;color:#f2b457}
+.category-heading .all-posts{position:absolute;right:102px;font-size:15px;font-weight:500;white-space:nowrap}
+
+/* 八个一级入口按清单顺序排列。分隔线只画在相邻格之间，留出整格的触控与键盘焦点范围。 */
+.category-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));grid-auto-rows:1fr;padding-bottom:2.6svh}
+.category-card{position:relative;margin:0;min-width:0}
+.category-card:not(:nth-child(4n))::after{content:"";position:absolute;pointer-events:none;width:1px;right:0;top:10%;bottom:10%;background:linear-gradient(transparent,var(--line) 20% 80%,transparent)}
+.category-card::before{position:absolute;pointer-events:none;height:1px;top:0;left:7%;right:7%;background:linear-gradient(90deg,transparent,var(--line) 20% 80%,transparent)}
+.category-card:nth-child(n+5)::before{content:""}
+.category-title{display:flex;height:100%;flex-direction:column;align-items:center;justify-content:center;gap:clamp(10px,2.05svh,24px);font-size:clamp(18px,min(2.68svh,1.75vw),25px);font-weight:650;line-height:1.45;letter-spacing:.025em;border-radius:12px;outline-offset:-5px}
+/* 插画沿用公共图集的分类坐标。名称和方向箭头一起居中，焦点进入时给出与悬停相同的反馈。 */
+.category-title::before{content:"";width:min(20svh,14vw,198px);aspect-ratio:1;background:url("categories.webp") var(--art,100% 100%)/300% 300% no-repeat;filter:drop-shadow(0 5px 5px #173b6310);transition:transform .25s}
+.category-title span{display:flex;align-items:center;gap:.45em;padding-left:.8em}
+.category-title span::after{content:"";width:.3em;height:.3em;border:solid var(--muted);border-width:.08em .08em 0 0;transform:rotate(45deg);transition:transform .2s,border-color .2s}
+.category-title:is(:hover,:focus-visible)::before{transform:translateY(-3px) rotate(-4deg)}
+.category-title:is(:hover,:focus-visible) span::after{border-color:var(--accent);transform:translateX(3px) rotate(45deg)}
+
+/* 页脚与图鉴边界对齐。保留原 GitHub 和 RSS 链接，回顶按钮留在页脚内，不浮在插画之上。 */
+.site-footer{min-height:var(--foot);gap:24px}
+.site-footer span{display:flex;align-items:center;gap:10px;margin-right:auto}
+.site-footer span::before{content:"";width:23px;aspect-ratio:1;background:url("favicon.svg") center/contain no-repeat}
+.site-footer .back-top{position:static;width:34px;height:34px;font-size:13px;background:transparent;border:1px solid var(--line);box-shadow:none}
+.site-footer .back-top:hover{background:var(--soft)}
+
+/* 宽屏滚过封面时，将原有固定控件移到分类标题两端，与图鉴左右边缘对齐。 */
+@media(min-width:961px) and (min-height:510px){
+  .menu-button,.theme-switch{position:fixed}
+  .past-cover :is(.menu-button,.theme-switch){top:calc(var(--head) / 2);transform:translateY(-50%)}
+  .past-cover .menu-button{left:calc((100% - var(--width)) / 2);color:var(--accent);background:var(--bg);border-color:var(--line);box-shadow:0 3px 16px #18355b10}
+  .past-cover .menu-button:hover{background:var(--soft)}
+  .past-cover .theme-switch{right:calc((100% - var(--width)) / 2)}
+  .past-cover .cover button:focus-visible{outline-color:var(--accent)}
+}
+/* 小桌面减少侧边留白，让较长的分类名称与插画都有完整的显示空间。 */
+@media(min-width:961px) and (max-width:1130px){
+  :root{--width:94vw}
+}
+/* 小屏将控件留在封面，第二屏的标题和归档分居两端。 */
+@media(max-width:960px),(max-height:509px){
+  .menu-button,.theme-switch{position:absolute}
+  .category-heading{justify-content:space-between}
+  .category-heading h2{font-size:clamp(22px,3.2svh,30px);letter-spacing:.05em;padding:0}
+  .category-heading h2 svg{height:9px}
+  .category-heading h2::before{display:none}
+  .category-heading h2::after{right:-1.7em;transform:none;width:1.5em;height:1.5em}
+  .category-heading .all-posts{right:0;font-size:14px}
+}
+/* 手机和竖屏平板改用两列四行。随行高缩小插画，避免最后一行侵入页脚。 */
+@media(max-width:960px) and (aspect-ratio < 1/1),(max-width:559px){
+  :root{--width:min(91vw,750px);--head:clamp(52px,10.7svh,120px);--foot:clamp(44px,7.4svh,78px)}
+  .category-grid{grid-template-columns:repeat(2,minmax(0,1fr));padding-bottom:1svh}
+  .category-card:nth-child(2n)::after{display:none}
+  .category-card:nth-child(n+3)::before{content:""}
+  .category-title{font-size:clamp(14px,min(4.1vw,2.45svh),20px);gap:clamp(4px,1svh,11px)}
+  .category-title::before{width:min(11.8svh,25vw,142px)}
+  .category-title span{padding-left:.65em}
+}
+/* 横屏手机和较矮窗口保留四列两行，用更紧凑的标题、图文间距和页脚节省高度。 */
+@media(min-width:560px) and (max-width:960px) and (min-aspect-ratio:1/1),(min-width:560px) and (max-height:509px){
+  :root{--width:94vw;--head:clamp(46px,13svh,112px);--foot:clamp(40px,9svh,72px)}
+  .category-grid{padding-bottom:1.5svh}
+  .category-title{font-size:clamp(13px,1.95vw,18px);gap:clamp(5px,1.6svh,14px)}
+  .category-title::before{width:min(20svh,15vw,137px)}
+}
+/* 最窄的页脚仍显示完整站名和三个入口，避免链接换行挤出第二屏。 */
+@media(max-width:640px){
+  .site-footer{gap:10px;font-size:11.5px}
+  .site-footer span{gap:6px}
+  .site-footer span::before{width:19px}
+  .site-footer .back-top{width:28px;height:28px}
+}
+/* 分屏等极矮的窄窗口把图文排成一行，四行分类仍互不遮挡。 */
+@media(max-width:559px) and (max-height:450px){
+  .category-title{flex-direction:row;gap:4px;font-size:13px}
+  .category-title::before{width:min(10vw,10svh)}
+  .category-title span{padding:0}
+}
